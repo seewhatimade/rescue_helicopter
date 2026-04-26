@@ -1,0 +1,3139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Rescue Helicopter!</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%;
+    overflow: hidden;
+    background: #1a1a2e;
+    font-family: 'Comic Sans MS', 'Chalkboard SE', cursive;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  canvas { display: block; width: 100%; height: 100%; }
+  #controls {
+    position: fixed;
+    bottom: 12px;
+    left: 0; right: 0;
+    display: flex;
+    justify-content: space-between;
+    padding: 0 16px;
+    pointer-events: none;
+    z-index: 10;
+  }
+  .ctrl-group { display: flex; gap: 8px; pointer-events: auto; align-items: flex-end; }
+  .ctrl-pad {
+    display: grid;
+    grid-template-columns: 64px 64px 64px;
+    grid-template-rows: 64px 64px;
+    gap: 4px;
+  }
+  .ctrl-btn {
+    width: 64px; height: 64px;
+    border-radius: 50%;
+    border: 3px solid rgba(255,255,255,0.45);
+    background: rgba(255,255,255,0.18);
+    color: #fff;
+    font-size: 26px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+  }
+  .ctrl-btn:active { background: rgba(255,255,255,0.35); }
+  .ctrl-btn.cage {
+    background: rgba(255, 200, 60, 0.5);
+    border-color: rgba(255, 230, 120, 0.85);
+    color: #5a3000;
+    font-weight: bold;
+    font-size: 16px;
+  }
+  .ctrl-btn.cage:active { background: rgba(255, 220, 100, 0.75); }
+  .ctrl-btn.drop {
+    background: rgba(120, 220, 140, 0.5);
+    border-color: rgba(180, 255, 200, 0.85);
+    color: #103010;
+    font-weight: bold;
+    font-size: 16px;
+  }
+  .ctrl-btn.drop:active { background: rgba(160, 240, 180, 0.75); }
+  .ctrl-spacer { width: 64px; height: 64px; }
+  @media (min-width: 800px) { #controls { display: none; } }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="controls">
+  <div class="ctrl-group">
+    <div class="ctrl-pad">
+      <div class="ctrl-spacer"></div>
+      <div class="ctrl-btn" id="btn-up">&#x2B06;</div>
+      <div class="ctrl-spacer"></div>
+      <div class="ctrl-btn" id="btn-left">&#x2B05;</div>
+      <div class="ctrl-btn" id="btn-down">&#x2B07;</div>
+      <div class="ctrl-btn" id="btn-right">&#x27A1;</div>
+    </div>
+  </div>
+  <div class="ctrl-group">
+    <div class="ctrl-btn drop" id="btn-drop">OUT</div>
+    <div class="ctrl-btn cage" id="btn-cage">CAGE</div>
+  </div>
+</div>
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+let W, H;
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+}
+resize();
+window.addEventListener('resize', resize);
+
+// --- World ---
+const WORLD_W = 2600;
+const GROUND_Y_RATIO = 0.78;
+function groundY() { return H * GROUND_Y_RATIO; }
+
+// --- Audio ---
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+let rotorNode = null;
+function startRotor() {
+  if (rotorNode) return;
+  const t = audioCtx.currentTime;
+  const o = audioCtx.createOscillator(); o.type = 'sawtooth'; o.frequency.value = 70;
+  const lfo = audioCtx.createOscillator(); lfo.type = 'sine'; lfo.frequency.value = 18;
+  const lfoGain = audioCtx.createGain(); lfoGain.gain.value = 18;
+  lfo.connect(lfoGain).connect(o.frequency);
+  const f = audioCtx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 400;
+  const g = audioCtx.createGain(); g.gain.value = 0.04;
+  o.connect(f).connect(g).connect(audioCtx.destination);
+  o.start(t); lfo.start(t);
+  rotorNode = { o, lfo, g };
+}
+function setRotorVolume(v) { if (rotorNode) rotorNode.g.gain.setTargetAtTime(v, audioCtx.currentTime, 0.1); }
+
+function playWinch() {
+  const t = audioCtx.currentTime;
+  const o = audioCtx.createOscillator(); const g = audioCtx.createGain();
+  o.type = 'square'; o.frequency.value = 120;
+  g.gain.setValueAtTime(0.04, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 0.1);
+  o.connect(g); g.connect(audioCtx.destination); o.start(t); o.stop(t + 0.1);
+}
+function playBoard() {
+  const t = audioCtx.currentTime;
+  [523, 784].forEach((f, i) => {
+    const o = audioCtx.createOscillator(); const g = audioCtx.createGain();
+    o.type = 'triangle'; o.frequency.value = f;
+    g.gain.setValueAtTime(0, t + i * 0.06);
+    g.gain.linearRampToValueAtTime(0.1, t + i * 0.06 + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + i * 0.06 + 0.2);
+    o.connect(g); g.connect(audioCtx.destination); o.start(t + i * 0.06); o.stop(t + i * 0.06 + 0.22);
+  });
+}
+function playRescue() {
+  const t = audioCtx.currentTime;
+  [659, 784, 988, 1175].forEach((f, i) => {
+    const o = audioCtx.createOscillator(); const g = audioCtx.createGain();
+    o.type = 'triangle'; o.frequency.value = f;
+    g.gain.setValueAtTime(0, t + i * 0.07);
+    g.gain.linearRampToValueAtTime(0.12, t + i * 0.07 + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + i * 0.07 + 0.3);
+    o.connect(g); g.connect(audioCtx.destination); o.start(t + i * 0.07); o.stop(t + i * 0.07 + 0.32);
+  });
+}
+function playSiren() {
+  const t = audioCtx.currentTime;
+  const o = audioCtx.createOscillator(); const g = audioCtx.createGain();
+  o.type = 'sine';
+  o.frequency.setValueAtTime(720, t);
+  o.frequency.linearRampToValueAtTime(540, t + 0.18);
+  o.frequency.linearRampToValueAtTime(720, t + 0.36);
+  g.gain.setValueAtTime(0.08, t);
+  g.gain.linearRampToValueAtTime(0, t + 0.4);
+  o.connect(g); g.connect(audioCtx.destination); o.start(t); o.stop(t + 0.4);
+}
+function playHurt() {
+  const t = audioCtx.currentTime;
+  const o = audioCtx.createOscillator(); const g = audioCtx.createGain();
+  o.type = 'sawtooth';
+  o.frequency.setValueAtTime(280, t);
+  o.frequency.exponentialRampToValueAtTime(90, t + 0.35);
+  g.gain.setValueAtTime(0.13, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 0.4);
+  o.connect(g); g.connect(audioCtx.destination); o.start(t); o.stop(t + 0.42);
+}
+function playRumble() {
+  const t = audioCtx.currentTime;
+  const buf = audioCtx.createBuffer(1, audioCtx.sampleRate * 0.6, audioCtx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / d.length);
+  const src = audioCtx.createBufferSource(); src.buffer = buf;
+  const g = audioCtx.createGain(); g.gain.setValueAtTime(0.15, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.6);
+  const f = audioCtx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 250;
+  src.connect(f); f.connect(g); g.connect(audioCtx.destination); src.start(t);
+}
+function playGameOver() {
+  const t = audioCtx.currentTime;
+  [440, 370, 311, 247].forEach((f, i) => {
+    const o = audioCtx.createOscillator(); const g = audioCtx.createGain();
+    o.type = 'triangle'; o.frequency.value = f;
+    g.gain.setValueAtTime(0, t + i * 0.18);
+    g.gain.linearRampToValueAtTime(0.13, t + i * 0.18 + 0.04);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + i * 0.18 + 0.45);
+    o.connect(g); g.connect(audioCtx.destination); o.start(t + i * 0.18); o.stop(t + i * 0.18 + 0.5);
+  });
+}
+function playLevelWin() {
+  const t = audioCtx.currentTime;
+  [523, 659, 784, 1047, 1319].forEach((f, i) => {
+    const o = audioCtx.createOscillator(); const g = audioCtx.createGain();
+    o.type = 'triangle'; o.frequency.value = f;
+    g.gain.setValueAtTime(0, t + i * 0.12);
+    g.gain.linearRampToValueAtTime(0.14, t + i * 0.12 + 0.03);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + i * 0.12 + 0.5);
+    o.connect(g); g.connect(audioCtx.destination); o.start(t + i * 0.12); o.stop(t + i * 0.12 + 0.55);
+  });
+}
+
+// =============================================================================
+// PROCEDURAL BACKGROUND MUSIC (no external audio files — see LICENSE.md)
+// 16-step loop, I-vi-IV-V chord progression in C major @ 110 BPM.
+// =============================================================================
+const NOTE_FREQ = {
+  C3: 130.81, D3: 146.83, E3: 164.81, F3: 174.61, G3: 196,    A3: 220,    B3: 246.94,
+  C4: 261.63, D4: 293.66, E4: 329.63, F4: 349.23, G4: 392,    A4: 440,    B4: 493.88,
+  C5: 523.25, D5: 587.33, E5: 659.25, F5: 698.46, G5: 783.99, A5: 880,    B5: 987.77,
+};
+// [bass-note-or-null, melody-note-or-null, kick-on-this-beat]
+const MUSIC_LOOP = [
+  // Chord I (C major)
+  ['C3', 'C5', true ], [null, 'E5', false], ['G3', 'G5', false], [null, 'E5', false],
+  // Chord vi (A minor)
+  ['A3', 'A4', true ], [null, 'C5', false], ['E4', 'E5', false], [null, 'C5', false],
+  // Chord IV (F major)
+  ['F3', 'F4', true ], [null, 'A4', false], ['C4', 'C5', false], [null, 'A4', false],
+  // Chord V (G major)
+  ['G3', 'G4', true ], [null, 'B4', false], ['D4', 'D5', false], [null, 'B4', false],
+];
+let musicState = {
+  on: true,
+  noteIdx: 0,
+  nextNoteTime: 0,
+  bpm: 110,
+};
+
+function playMusicTone(t, freq, dur, type, vol) {
+  const o = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  o.type = type;
+  o.frequency.value = freq;
+  g.gain.setValueAtTime(0, t);
+  g.gain.linearRampToValueAtTime(vol, t + 0.01);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g); g.connect(audioCtx.destination);
+  o.start(t); o.stop(t + dur + 0.05);
+}
+function playMusicKick(t) {
+  const o = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  o.type = 'sine';
+  o.frequency.setValueAtTime(120, t);
+  o.frequency.exponentialRampToValueAtTime(40, t + 0.1);
+  g.gain.setValueAtTime(0.07, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 0.13);
+  o.connect(g); g.connect(audioCtx.destination);
+  o.start(t); o.stop(t + 0.14);
+}
+function updateMusic() {
+  if (!musicState.on) { musicState.nextNoteTime = 0; return; }
+  if (audioCtx.state !== 'running') return;
+  const now = audioCtx.currentTime;
+  const eighthDur = 60 / musicState.bpm / 2; // 8th note duration in seconds
+  if (musicState.nextNoteTime < now) musicState.nextNoteTime = now + 0.05;
+  // Schedule notes ~0.2 sec ahead for smooth playback
+  while (musicState.nextNoteTime < now + 0.2) {
+    const t = musicState.nextNoteTime;
+    const [bass, melody, kick] = MUSIC_LOOP[musicState.noteIdx % MUSIC_LOOP.length];
+    if (bass)   playMusicTone(t, NOTE_FREQ[bass],   eighthDur * 1.7, 'triangle', 0.04);
+    if (melody) playMusicTone(t, NOTE_FREQ[melody], eighthDur * 0.85, 'square',   0.022);
+    if (kick)   playMusicKick(t);
+    musicState.noteIdx++;
+    musicState.nextNoteTime += eighthDur;
+  }
+}
+function toggleMusic() {
+  musicState.on = !musicState.on;
+  if (!musicState.on) musicState.nextNoteTime = 0;
+}
+
+// --- Input ---
+const keys = {};
+window.addEventListener('keydown', e => {
+  keys[e.key] = true;
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key)) e.preventDefault();
+  // Music toggle (M)
+  if ((e.key === 'm' || e.key === 'M') && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+    toggleMusic();
+    e.preventDefault();
+  }
+});
+window.addEventListener('keyup', e => { keys[e.key] = false; });
+function resumeAudio() {
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  startRotor();
+}
+canvas.addEventListener('mousedown', resumeAudio);
+canvas.addEventListener('touchstart', resumeAudio, { passive: true });
+window.addEventListener('keydown', resumeAudio);
+
+const mobileKeys = { up:false, down:false, left:false, right:false, cage:false, drop:false };
+function setupBtn(id, key) {
+  const el = document.getElementById(id);
+  el.addEventListener('touchstart', e => { e.preventDefault(); mobileKeys[key] = true; resumeAudio(); }, { passive: false });
+  el.addEventListener('touchend', e => { e.preventDefault(); mobileKeys[key] = false; });
+  el.addEventListener('touchcancel', e => { mobileKeys[key] = false; });
+  el.addEventListener('mousedown', () => { mobileKeys[key] = true; resumeAudio(); });
+  el.addEventListener('mouseup', () => { mobileKeys[key] = false; });
+  el.addEventListener('mouseleave', () => { mobileKeys[key] = false; });
+}
+setupBtn('btn-up', 'up');
+setupBtn('btn-down', 'down');
+setupBtn('btn-left', 'left');
+setupBtn('btn-right', 'right');
+setupBtn('btn-cage', 'cage');
+setupBtn('btn-drop', 'drop');
+
+function isUp()    { return keys['ArrowUp']    || keys['w'] || mobileKeys.up; }
+function isDown()  { return keys['ArrowDown']  || keys['s'] || mobileKeys.down; }
+function isLeft()  { return keys['ArrowLeft']  || keys['a'] || mobileKeys.left; }
+function isRight() { return keys['ArrowRight'] || keys['d'] || mobileKeys.right; }
+function isCage()  { return keys[' '] || keys['Enter'] || mobileKeys.cage; }
+function isDrop()  { return keys['x'] || keys['X'] || mobileKeys.drop; }
+
+// --- Constants ---
+const HELI_W = 70, HELI_H = 24;
+const HELI_SPEED = 4.2;
+const CABLE_MAX = 360;
+const CABLE_SPEED = 3.5;
+const CAGE_W = 32, CAGE_H = 28;
+const CAGE_CAPACITY = 4;
+const PERSON_W = 14, PERSON_H = 22;
+const PERSON_WALK_SPEED = 1.0;
+const HEART_MAX = 5;
+const PICKUP_RADIUS = 70;
+const HELI_INVULN_FRAMES = 70;
+// Hospital / safety zone — x is randomized per level (left, center, or right).
+let SAFETY_ZONE = { x: 40, w: 200 };
+const DAM_HEIGHT = 180;
+
+// Pick a random hospital x from 3 candidates (LEFT, CENTER, RIGHT), filtering
+// out any candidate that would visually overlap a disaster in this level.
+function pickHospitalX(cfg) {
+  const w = SAFETY_ZONE.w;
+  const candidates = [
+    40,                                    // LEFT
+    Math.round((WORLD_W - w) / 2),         // CENTER (of world)
+    WORLD_W - w - 40,                      // RIGHT
+  ];
+  // Also add level-specific gap candidates between disasters so each level has
+  // a real "in-between" placement.
+  if (cfg.disaster === 'volcano') {
+    for (let i = 0; i < cfg.instances.length - 1; i++) {
+      const a = cfg.instances[i], b = cfg.instances[i + 1];
+      const g1 = a.cx + a.baseW / 2 + a.lavaSpread + 20;
+      const g2 = b.cx - b.baseW / 2 - 20;
+      if (g2 - g1 > w) candidates.push(Math.round((g1 + g2 - w) / 2));
+    }
+  } else if (cfg.disaster === 'tornado') {
+    for (let i = 0; i < cfg.instances.length - 1; i++) {
+      const a = cfg.instances[i], b = cfg.instances[i + 1];
+      const g1 = a.sweepRight + a.radius + 20;
+      const g2 = b.sweepLeft - b.radius - 20;
+      if (g2 - g1 > w) candidates.push(Math.round((g1 + g2 - w) / 2));
+    }
+  } else if (cfg.disaster === 'flood') {
+    for (let i = 0; i < cfg.instances.length - 1; i++) {
+      const a = cfg.instances[i], b = cfg.instances[i + 1];
+      const g1 = a.x + a.w + (a.hillW || 160) / 2;
+      const g2 = b.x;
+      if (g2 - g1 > w) candidates.push(Math.round((g1 + g2 - w) / 2));
+    }
+  }
+  const valid = candidates.filter(x => isHospitalSpotValid(x, w, cfg));
+  if (valid.length === 0) return 40; // fallback
+  return valid[Math.floor(Math.random() * valid.length)];
+}
+function isHospitalSpotValid(x, w, cfg) {
+  const hospEnd = x + w;
+  if (cfg.disaster === 'volcano') {
+    for (const v of cfg.instances) {
+      const dStart = v.cx - v.baseW / 2 - 20;
+      const dEnd = v.cx + v.baseW / 2 + v.lavaSpread + 20;
+      if (x < dEnd && hospEnd > dStart) return false;
+    }
+  } else if (cfg.disaster === 'tornado') {
+    for (const t of cfg.instances) {
+      const dStart = t.sweepLeft - t.radius - 20;
+      const dEnd = t.sweepRight + t.radius + 20;
+      if (x < dEnd && hospEnd > dStart) return false;
+    }
+  } else if (cfg.disaster === 'flood') {
+    for (const f of cfg.instances) {
+      const damX = f.damSide === 'left' ? f.x : f.x + f.w;
+      const dStart = damX - 18; // dam left edge
+      const hillW = f.hillW || 160;
+      const dEnd = f.x + f.w + hillW / 2; // hill right edge
+      if (x < dEnd && hospEnd > dStart) return false;
+    }
+  }
+  return true;
+}
+
+// --- Names ---
+const NAMES = [
+  'Sam', 'Ana', 'Luna', 'Max', 'Noah', 'Mia', 'Leo', 'Zoe',
+  'Jay', 'Kai', 'Ivy', 'Ben', 'Eve', 'Tom', 'Lily', 'Finn',
+  'Ruby', 'Owen', 'Pip', 'Cleo', 'Hugo', 'Nora', 'Asa', 'Wren',
+];
+
+// --- Levels ---
+// Each level = one disaster TYPE with multiple instances of varying size.
+// People are placed at fixed positions, all visible at level start.
+const LEVELS = [
+  {
+    name: 'Volcano Valley',
+    disaster: 'volcano',
+    duration: 60 * 70, // 70s before disasters fully peak
+    instances: [
+      { cx:  820, baseW: 240, peakH: 200, lavaSpread: 240 },
+      { cx: 1450, baseW: 340, peakH: 280, lavaSpread: 320 }, // big
+      { cx: 2150, baseW: 180, peakH: 160, lavaSpread: 100 }, // small (shorter spread → room for right hospital)
+    ],
+    people: [
+      { x: 1000 },
+      { x: 1080 },
+      { x: 1700 },
+      { x: 1780 },
+      { x: 1860 },
+      { x: 2310 },
+    ],
+  },
+  {
+    name: 'Twister Town',
+    disaster: 'tornado',
+    duration: 60 * 70,
+    instances: [
+      { x: 900,  radius: 50, sweepLeft: 720,  sweepRight: 1100, formFrames: 480, speed: 0.30 },
+      { x: 1750, radius: 70, sweepLeft: 1500, sweepRight: 2000, formFrames: 540, speed: 0.28 }, // big & slower
+    ],
+    people: [
+      { x: 780 }, { x: 920 }, { x: 1080 },
+      { x: 1530 }, { x: 1750 }, { x: 1950 },
+    ],
+  },
+  {
+    name: 'Flood Plains',
+    disaster: 'flood',
+    duration: 60 * 80,
+    instances: [
+      {
+        x: 700, w: 720, damSide: 'left',
+        hillSide: 'right', hillH: 200, hillW: 160,
+        riseRate: 0.04, peakWaterY: -130,
+        platforms: [
+          { dx:  80, height:  30, kind: 'mound' },
+          { dx: 220, height:  60, kind: 'house' },
+          { dx: 380, height: 160, kind: 'house_tall' },     // occupied tall
+          { dx: 520, height: 170, kind: 'house_tall', noPerson: true }, // empty drop spot, clears hill
+        ],
+      },
+      {
+        x: 1740, w: 720, damSide: 'left',
+        hillSide: 'right', hillH: 220, hillW: 180,
+        riseRate: 0.04, peakWaterY: -140,
+        platforms: [
+          { dx:  80, height:  40, kind: 'mound' },
+          { dx: 220, height:  80, kind: 'house' },
+          { dx: 380, height: 170, kind: 'house_tall' },
+          { dx: 510, height: 180, kind: 'house_tall', noPerson: true },
+        ],
+      },
+    ],
+    people: [], // populated from platforms in startLevel
+  },
+];
+
+// --- Game state ---
+let heli, cage, people, particles, floats;
+let volcanoes, tornadoes, floods;
+let ambulance;
+let camera, hearts, gameState, stateTimer;
+let score = 0;
+let currentLevelIdx = 0;
+let level;            // active level config + counters
+let rescuedThisLevel; // [{name, color, isVip}, ...]
+let lostThisLevel;    // count
+let totalRescued = 0;
+let levelTimer = 0;
+
+// --- Hazards & power-ups ---
+let bombs = [];          // volcanic rocks + tornado wood debris
+let floatingDebris = []; // logs/barrels on flood water
+let powerUps = [];       // collectibles
+let windGust = { vx: 0, frames: 0 };
+let lightning = { flashFrames: 0, strikeFrames: 0, strikeBranches: [] };
+let screenShakeFrames = 0;
+let screenShakeMag = 0;
+let speedBoost = 0;      // frames remaining
+
+// --- Utility ---
+function rectOverlap(a, b) {
+  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+function pointInTriangle(px, py, x1, y1, x2, y2, x3, y3) {
+  const s = (x1 - x3) * (py - y3) - (y1 - y3) * (px - x3);
+  const t = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1);
+  if ((s < 0) !== (t < 0) && s !== 0 && t !== 0) return false;
+  const d = (x3 - x2) * (py - y2) - (y3 - y2) * (px - x2);
+  return d === 0 || (d < 0) === (s + t <= 0);
+}
+
+// --- Person colors (consistent skin/clothing palette) ---
+const PERSON_COLORS = [
+  { skin: '#f3c8a0', shirt: '#3b6dff', pants: '#2a2a4a', hair: '#3a2a1a' },
+  { skin: '#d49866', shirt: '#ff7a3b', pants: '#2c4a30', hair: '#1a1a1a' },
+  { skin: '#f5d9b8', shirt: '#9b3bff', pants: '#5a3a2a', hair: '#c66b2b' },
+  { skin: '#cc8b54', shirt: '#3bd07a', pants: '#3a3a3a', hair: '#1a1a1a' },
+  { skin: '#f0c89a', shirt: '#ffd14a', pants: '#2a3a5a', hair: '#5a3a1a' },
+  { skin: '#e0a070', shirt: '#ff5a8a', pants: '#404a30', hair: '#3a2a1a' },
+  { skin: '#f5c8a8', shirt: '#3acccc', pants: '#403060', hair: '#7a3a1a' },
+  { skin: '#bb7e4f', shirt: '#ff9933', pants: '#2a4a4a', hair: '#222' },
+];
+
+let personId = 1;
+function makePerson(name, color, x, y, threatRef) {
+  return {
+    id: personId++,
+    name, color, threatRef,
+    x, y, homeX: x, homeY: y,
+    state: 'idle',  // idle | boarding | in_cage | dropped_waiting | in_ambulance | unloading | safe
+    preBoardingState: 'idle', // restored if boarding aborts
+    targetX: x, targetY: y,
+    dir: 1,
+    walkPhase: Math.random() * Math.PI * 2,
+    waveAmount: Math.random() * Math.PI * 2,
+    waveSpeed: 4 + Math.random() * 2,
+    inDanger: false,
+    safeTimer: 0,
+    dropCooldown: 0, // frames after a drop during which they won't try to re-board
+  };
+}
+
+// --- Build disaster instance state from level config ---
+function makeVolcano(cfg) {
+  const v = {
+    cx: cfg.cx,
+    peakY: groundY() - cfg.peakH,
+    baseW: cfg.baseW,
+    lavaProgress: 0,
+    lavaSpread: cfg.lavaSpread, // how far past the base lava can reach
+    nextBigErupt: 60 + Math.random() * 120,
+  };
+  v.path = computeVolcanoPath(v);
+  return v;
+}
+function computeVolcanoPath(v) {
+  const peakX = v.cx, peakY = v.peakY;
+  const baseX = v.cx + v.baseW * 0.5;
+  const baseY = groundY();
+  const slopeDist = Math.hypot(baseX - peakX, baseY - peakY);
+  const groundDist = v.lavaSpread;
+  return { peakX, peakY, baseX, baseY, slopeDist, groundDist, totalDist: slopeDist + groundDist };
+}
+function lavaTipPos(v) {
+  const path = v.path;
+  const dist = Math.max(0, Math.min(path.totalDist, v.lavaProgress * path.totalDist));
+  if (dist <= path.slopeDist) {
+    const t = path.slopeDist === 0 ? 0 : (dist / path.slopeDist);
+    return {
+      x: path.peakX + (path.baseX - path.peakX) * t,
+      y: path.peakY + (path.baseY - path.peakY) * t,
+      onSlope: true, slopeT: t, groundT: 0,
+    };
+  } else {
+    const groundT = path.groundDist === 0 ? 0 : ((dist - path.slopeDist) / path.groundDist);
+    return {
+      x: path.baseX + path.groundDist * groundT,
+      y: path.baseY,
+      onSlope: false, slopeT: 1, groundT,
+    };
+  }
+}
+
+function makeTornado(cfg) {
+  const startX = (cfg.sweepLeft + cfg.sweepRight) / 2;
+  return {
+    x: startX,
+    targetX: cfg.sweepRight,
+    sweepLeft: cfg.sweepLeft,
+    sweepRight: cfg.sweepRight,
+    radius: cfg.radius,
+    speed: cfg.speed || 0.45,
+    formFrames: cfg.formFrames || 240,
+    age: 0,
+    alpha: 0,
+    phase: 0,
+  };
+}
+
+// Pick the start position within a tornado's sweep range that maximizes the
+// minimum distance to any nearby person — so the tornado doesn't form on top of one.
+function findSafeStart(cfgInst, peopleX) {
+  let bestX = (cfgInst.sweepLeft + cfgInst.sweepRight) / 2;
+  let bestMinDist = -Infinity;
+  for (let i = 0; i <= 30; i++) {
+    const x = cfgInst.sweepLeft + (cfgInst.sweepRight - cfgInst.sweepLeft) * (i / 30);
+    let minDist = Infinity;
+    for (const px of peopleX) {
+      const d = Math.abs(px - x);
+      if (d < minDist) minDist = d;
+    }
+    if (peopleX.length === 0) minDist = Infinity;
+    if (minDist > bestMinDist) {
+      bestMinDist = minDist;
+      bestX = x;
+    }
+  }
+  return bestX;
+}
+
+function makeFlood(cfg) {
+  const damX = cfg.damSide === 'left' ? cfg.x : cfg.x + cfg.w;
+  const platforms = cfg.platforms.map(pl => ({
+    x: cfg.x + pl.dx,
+    y: groundY() - pl.height,
+    w: pl.kind === 'house' ? 100 : pl.kind === 'house_tall' ? 100 : 90,
+    h: pl.height,
+    kind: pl.kind,
+    noPerson: !!pl.noPerson,
+  }));
+  // Add a hill on the opposite side of the dam — so the flood isn't just a
+  // wall of water; both sides have something visible holding it back.
+  if (cfg.hillSide) {
+    const hw = cfg.hillW || 160;
+    const hh = cfg.hillH || 200;
+    let hx;
+    if (cfg.hillSide === 'right') hx = cfg.x + cfg.w - hw / 2; // straddle the right edge
+    else hx = cfg.x - hw / 2;                                  // straddle the left edge
+    platforms.push({
+      x: hx, y: groundY() - hh, w: hw, h: hh,
+      kind: 'hill', noPerson: true,
+    });
+  }
+  return {
+    cfg,
+    x: cfg.x, w: cfg.w,
+    damX,
+    waterY: groundY() + 20,
+    restY: groundY() + 20,
+    riseRate: cfg.riseRate,
+    drainRate: 0.6,
+    targetY: groundY() + cfg.peakWaterY,
+    wavePhase: Math.random() * Math.PI * 2,
+    platforms,
+  };
+}
+
+// --- Level setup ---
+function startLevel(idx) {
+  currentLevelIdx = idx % LEVELS.length;
+  const cfg = LEVELS[currentLevelIdx];
+  level = { config: cfg, name: cfg.name, disaster: cfg.disaster, timer: 0 };
+  levelTimer = 0;
+  rescuedThisLevel = [];
+  lostThisLevel = 0;
+  hearts = HEART_MAX;
+  particles = [];
+  floats = [];
+
+  volcanoes = []; tornadoes = []; floods = [];
+
+  if (cfg.disaster === 'volcano') {
+    for (const inst of cfg.instances) volcanoes.push(makeVolcano(inst));
+  } else if (cfg.disaster === 'tornado') {
+    for (const inst of cfg.instances) tornadoes.push(makeTornado(inst));
+  } else if (cfg.disaster === 'flood') {
+    for (const inst of cfg.instances) floods.push(makeFlood(inst));
+  }
+
+  // Spawn all people at the start (visible)
+  people = [];
+  // Pick names + colors without repeats this level
+  const namePool = NAMES.slice().sort(() => Math.random() - 0.5);
+  const colorPool = PERSON_COLORS.slice().sort(() => Math.random() - 0.5);
+  let nameI = 0, colorI = 0;
+  function nextName() { return namePool[(nameI++) % namePool.length]; }
+  function nextColor() { return colorPool[(colorI++) % colorPool.length]; }
+
+  if (cfg.disaster === 'flood') {
+    // Place one person per platform for each flood — except platforms flagged
+    // noPerson (empty drop spots, hills, etc.)
+    for (let fi = 0; fi < floods.length; fi++) {
+      const f = floods[fi];
+      for (let pi = 0; pi < f.platforms.length; pi++) {
+        const pl = f.platforms[pi];
+        if (pl.noPerson) continue;
+        const px = pl.x + pl.w / 2;
+        const py = pl.y - PERSON_H;
+        people.push(makePerson(nextName(), nextColor(), px, py, { type:'flood', fi, pi }));
+      }
+    }
+  } else if (cfg.disaster === 'volcano') {
+    // Place each person at their config x; assign threatRef to nearest volcano whose lava can reach
+    for (const pcfg of cfg.people) {
+      // find volcano whose lava spread covers this x and which is to the LEFT of person
+      let chosen = null;
+      for (let vi = 0; vi < volcanoes.length; vi++) {
+        const v = volcanoes[vi];
+        const baseRight = v.cx + v.baseW * 0.5;
+        const reach = baseRight + v.lavaSpread;
+        if (pcfg.x > baseRight && pcfg.x <= reach) {
+          if (!chosen || pcfg.x - (chosen.v.cx + chosen.v.baseW * 0.5) > pcfg.x - baseRight) {
+            chosen = { vi, v };
+          }
+        }
+      }
+      const ref = chosen ? { type:'volcano', vi: chosen.vi } : { type:'none' };
+      people.push(makePerson(nextName(), nextColor(), pcfg.x, groundY() - PERSON_H, ref));
+    }
+  } else if (cfg.disaster === 'tornado') {
+    for (const pcfg of cfg.people) {
+      // Assign to nearest tornado within its sweep range
+      let chosen = null, bestDist = Infinity;
+      for (let ti = 0; ti < tornadoes.length; ti++) {
+        const t = tornadoes[ti];
+        const c = (t.sweepLeft + t.sweepRight) / 2;
+        const d = Math.abs(pcfg.x - c);
+        if (pcfg.x >= t.sweepLeft - 100 && pcfg.x <= t.sweepRight + 100 && d < bestDist) {
+          bestDist = d; chosen = { ti, t };
+        }
+      }
+      const ref = chosen ? { type:'tornado', ti: chosen.ti } : { type:'none' };
+      people.push(makePerson(nextName(), nextColor(), pcfg.x, groundY() - PERSON_H, ref));
+    }
+    // Reposition each tornado so it doesn't form right on top of a person
+    for (let ti = 0; ti < tornadoes.length; ti++) {
+      const t = tornadoes[ti];
+      const cfgInst = cfg.instances[ti];
+      const peopleX = people.filter(p => p.threatRef.type === 'tornado' && p.threatRef.ti === ti).map(p => p.x);
+      t.x = findSafeStart(cfgInst, peopleX);
+      // Sweep toward the farther end first
+      t.targetX = (Math.abs(t.x - cfgInst.sweepRight) > Math.abs(t.x - cfgInst.sweepLeft))
+        ? cfgInst.sweepRight : cfgInst.sweepLeft;
+    }
+  }
+
+  // Pick a hospital position (LEFT / CENTER / RIGHT) for this level
+  SAFETY_ZONE.x = pickHospitalX(cfg);
+
+  // Reset helicopter at safety zone (helipad)
+  heli = {
+    x: SAFETY_ZONE.x + 150,
+    y: H * 0.32,
+    vx: 0, vy: 0, dir: 1,
+    rotorPhase: 0, tailRotorPhase: 0, bobPhase: 0,
+    invuln: 0,
+  };
+  cage = {
+    cableLength: 0, angle: 0, angVel: 0,
+    x: heli.x, y: heli.y, passengers: [],
+  };
+  // Ambulance parked next to hospital, away from helipad
+  ambulance = {
+    homeX: SAFETY_ZONE.x + 50,
+    x: SAFETY_ZONE.x + 50,
+    y: groundY() - 36,
+    vx: 0,
+    dir: 1,            // facing direction (1 = right, -1 = left)
+    state: 'idle',
+    target: null,
+    passengers: [],
+    wheelPhase: 0,
+    sirenOn: false,
+    unloadDelay: 0,
+  };
+
+  // Reset hazards / power-ups
+  bombs = [];
+  floatingDebris = [];
+  powerUps = [];
+  windGust = { vx: 0, frames: 0 };
+  lightning = { flashFrames: 0, strikeFrames: 0, strikeBranches: [] };
+  screenShakeFrames = 0;
+  screenShakeMag = 0;
+  speedBoost = 0;
+
+  // Promote one random rescuee to VIP for this level (gold crown, +500)
+  if (people.length > 0) {
+    const vipIdx = Math.floor(Math.random() * people.length);
+    people[vipIdx].isVip = true;
+  }
+
+  cageDeliverDelay = 0;
+  cageDropDelay = 0;
+  gameState = 'playing';
+  stateTimer = 0;
+
+  cameraFollow(true);
+
+  // Rumble for volcanoes etc.
+  if (cfg.disaster === 'volcano') playRumble();
+}
+
+function cameraFollow(snap) {
+  if (!camera) camera = { x: 0 };
+  const target = Math.max(0, Math.min(WORLD_W - W, heli.x - W / 2));
+  if (snap) camera.x = target;
+  else camera.x += (target - camera.x) * 0.08;
+}
+
+let cageDeliverDelay = 0;
+let cageDropDelay = 0;
+
+// --- Clouds (random placement) ---
+let cloudData = null;
+function initClouds() {
+  cloudData = [];
+  const N = 26;
+  for (let i = 0; i < N; i++) {
+    cloudData.push({
+      x: Math.random() * (WORLD_W + 600) - 300,
+      y: 30 + Math.random() * 230,
+      r: 16 + Math.random() * 22,
+      vx: -(0.05 + Math.random() * 0.22),
+    });
+  }
+}
+function updateClouds() {
+  if (!cloudData) initClouds();
+  for (const c of cloudData) {
+    c.x += c.vx;
+    if (c.x < -300) c.x = WORLD_W + 300;
+  }
+}
+
+// --- Particles ---
+function spawnParticle(o) {
+  particles.push(Object.assign({
+    x:0, y:0, vx:0, vy:0, gravity:0,
+    life:1, decay:0.02, size:3, color:'#fff', shape:'circle',
+  }, o));
+}
+function updateParticles() {
+  for (const p of particles) {
+    p.x += p.vx; p.y += p.vy; p.vy += p.gravity;
+    p.life -= p.decay;
+  }
+  particles = particles.filter(p => p.life > 0);
+}
+function drawParticles() {
+  for (const p of particles) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, p.life);
+    ctx.fillStyle = p.color;
+    if (p.shape === 'circle') {
+      ctx.beginPath(); ctx.arc(p.x - camera.x, p.y, p.size * Math.max(0.2, p.life), 0, Math.PI * 2); ctx.fill();
+    } else if (p.shape === 'star') {
+      drawStar(p.x - camera.x, p.y, p.size);
+    }
+    ctx.restore();
+  }
+}
+function drawStar(x, y, r) {
+  ctx.beginPath();
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2 - Math.PI / 2;
+    const rr = (i % 2 === 0) ? r : r * 0.45;
+    const px = x + Math.cos(a) * rr, py = y + Math.sin(a) * rr;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath(); ctx.fill();
+}
+
+class FloatText {
+  constructor(x, y, text, color) {
+    this.x = x; this.y = y; this.text = text; this.color = color;
+    this.life = 1; this.vy = -1.2;
+  }
+  update() { this.y += this.vy; this.vy *= 0.97; this.life -= 0.018; }
+  draw() {
+    ctx.save();
+    ctx.globalAlpha = this.life;
+    ctx.font = "bold 22px 'Comic Sans MS', cursive";
+    ctx.textAlign = 'center';
+    ctx.fillStyle = this.color;
+    ctx.shadowColor = 'rgba(0,0,0,0.5)'; ctx.shadowBlur = 4;
+    ctx.fillText(this.text, this.x - camera.x, this.y);
+    ctx.restore();
+  }
+}
+
+// --- Background ---
+function drawBackground() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#7cc1ff');
+  g.addColorStop(0.5, '#b6dcff');
+  g.addColorStop(0.85, '#fff0d4');
+  g.addColorStop(1, '#ffd0a8');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+
+  // Distant mountains
+  ctx.save(); ctx.translate(-camera.x * 0.3, 0);
+  ctx.fillStyle = '#9bb0c8';
+  for (let i = 0; i < 14; i++) {
+    const mx = i * 240 + 40;
+    const my = groundY() - 100 - (i % 3) * 30;
+    ctx.beginPath();
+    ctx.moveTo(mx - 120, groundY());
+    ctx.lineTo(mx, my);
+    ctx.lineTo(mx + 120, groundY());
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+
+  // Clouds (independently positioned, drift with parallax)
+  if (!cloudData) initClouds();
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  for (const c of cloudData) {
+    const sx = c.x - camera.x * 0.4;
+    if (sx > -100 && sx < W + 100) drawCloud(sx, c.y, c.r);
+  }
+
+  // Ground
+  const gy = groundY();
+  const gg = ctx.createLinearGradient(0, gy, 0, H);
+  gg.addColorStop(0, '#7ec06b'); gg.addColorStop(1, '#3b6e3a');
+  ctx.fillStyle = gg; ctx.fillRect(0, gy, W, H - gy);
+
+  // Grass tufts
+  ctx.fillStyle = '#9be07a';
+  for (let wx = 0; wx < WORLD_W; wx += 14) {
+    const sx = wx - camera.x;
+    if (sx < -10 || sx > W + 10) continue;
+    ctx.fillRect(sx, gy - 2, 2, 3);
+    ctx.fillRect(sx + 5, gy - 4, 2, 5);
+  }
+}
+function drawCloud(x, y, r) {
+  ctx.beginPath();
+  ctx.arc(x - r * 0.7, y, r * 0.65, 0, Math.PI * 2);
+  ctx.arc(x, y - r * 0.3, r, 0, Math.PI * 2);
+  ctx.arc(x + r * 0.8, y, r * 0.7, 0, Math.PI * 2);
+  ctx.arc(x + r * 0.2, y + r * 0.3, r * 0.65, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+// --- Hospital + helipad ---
+function hospitalRect() {
+  // 90 wide hospital tucked at the left of the (narrower) safety zone
+  return { x: SAFETY_ZONE.x + 5, y: groundY() - 100, w: 90, h: 100 };
+}
+function drawSafetyZone() {
+  const zx = SAFETY_ZONE.x;
+  const zy = groundY();
+
+  // Helipad — at right side of safety zone
+  const hpx = zx + 150, hpy = zy - 1;
+  ctx.save();
+  ctx.fillStyle = 'rgba(40,40,50,0.85)';
+  ctx.beginPath();
+  ctx.ellipse(hpx - camera.x, hpy + 4, 45, 12, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#fff5a8';
+  ctx.font = "bold 28px 'Comic Sans MS', cursive";
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('H', hpx - camera.x, hpy - 2);
+  ctx.restore();
+
+  // Hospital building
+  const r = hospitalRect();
+  const hx = r.x - camera.x, hy = r.y;
+  ctx.fillStyle = '#fafafa';
+  ctx.fillRect(hx, hy, r.w, r.h);
+  // Roof
+  ctx.fillStyle = '#c84040';
+  ctx.beginPath();
+  ctx.moveTo(hx - 5, hy);
+  ctx.lineTo(hx + r.w / 2, hy - 24);
+  ctx.lineTo(hx + r.w + 5, hy);
+  ctx.closePath(); ctx.fill();
+  // Windows (2 cols x 3 rows, fitted to narrower body)
+  ctx.fillStyle = '#7ec1f0';
+  for (let i = 0; i < 2; i++) for (let j = 0; j < 3; j++) {
+    ctx.fillRect(hx + 8 + i * 44, hy + 12 + j * 24, 24, 14);
+  }
+  // Door
+  ctx.fillStyle = '#5a3a1a';
+  ctx.fillRect(hx + r.w / 2 - 9, hy + r.h - 24, 18, 24);
+  // Red cross sign on top
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(hx + r.w / 2 - 14, hy - 18, 28, 28);
+  ctx.fillStyle = '#d83030';
+  ctx.fillRect(hx + r.w / 2 - 4, hy - 18, 8, 28);
+  ctx.fillRect(hx + r.w / 2 - 14, hy - 8, 28, 8);
+
+  // SAFE ZONE label centered above the zone
+  ctx.save();
+  ctx.font = "bold 14px 'Comic Sans MS', cursive";
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#2c6e2c';
+  ctx.shadowColor = 'rgba(255,255,255,0.7)'; ctx.shadowBlur = 4;
+  ctx.fillText('★ SAFE ZONE ★', zx + SAFETY_ZONE.w / 2 - camera.x, zy - 120);
+  ctx.restore();
+}
+
+// --- Ambulance ---
+function ambulanceRect() {
+  return { x: ambulance.x, y: ambulance.y, w: 80, h: 36 };
+}
+function drawAmbulance() {
+  const x = ambulance.x - camera.x;
+  const y = ambulance.y;
+  const dir = ambulance.dir || 1;
+
+  // Mirror the body horizontally around the vehicle's centerline so the cab
+  // (always drawn on the right of the body) faces the direction of travel.
+  ctx.save();
+  if (dir === -1) {
+    const cx = x + 40; // 80-wide vehicle, center at +40
+    ctx.translate(cx, 0);
+    ctx.scale(-1, 1);
+    ctx.translate(-cx, 0);
+  }
+
+  // Body (drawn as if facing right; transform handles flip)
+  ctx.fillStyle = '#fafafa'; ctx.fillRect(x, y, 70, 30);
+  ctx.fillStyle = '#fafafa'; ctx.fillRect(x + 50, y + 4, 30, 26);
+  // Window
+  ctx.fillStyle = '#9bd1f0'; ctx.fillRect(x + 54, y + 8, 22, 12);
+  // Stripe
+  ctx.fillStyle = '#d83030'; ctx.fillRect(x, y + 16, 80, 4);
+  // Cross
+  ctx.fillStyle = '#d83030';
+  ctx.fillRect(x + 22, y + 4, 12, 4);
+  ctx.fillRect(x + 26, y, 4, 12);
+  // Wheels (rotation)
+  ambulance.wheelPhase += Math.abs(ambulance.vx) * 0.1;
+  for (const wx of [14, 64]) {
+    ctx.fillStyle = '#222';
+    ctx.beginPath(); ctx.arc(x + wx, y + 32, 6, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#999';
+    ctx.beginPath(); ctx.arc(x + wx, y + 32, 2.5, 0, Math.PI * 2); ctx.fill();
+    // Spoke
+    ctx.strokeStyle = '#222'; ctx.lineWidth = 1;
+    const sa = ambulance.wheelPhase;
+    ctx.beginPath();
+    ctx.moveTo(x + wx + Math.cos(sa) * 5, y + 32 + Math.sin(sa) * 5);
+    ctx.lineTo(x + wx + Math.cos(sa + Math.PI) * 5, y + 32 + Math.sin(sa + Math.PI) * 5);
+    ctx.stroke();
+  }
+  // Light bar
+  if (ambulance.sirenOn || ambulance.state !== 'idle') {
+    const flash = Math.floor(Date.now() / 200) % 2 === 0;
+    ctx.fillStyle = flash ? '#ff4040' : '#3060ff';
+  } else {
+    ctx.fillStyle = '#777';
+  }
+  ctx.fillRect(x + 24, y - 4, 28, 4);
+
+  ctx.restore(); // end mirror
+}
+
+// Build the list of x-ranges where the ambulance is NOT allowed to drive.
+// Hospital and helipad are NOT included (ambulance can drive through them).
+function getBlockedRanges() {
+  const ranges = [];
+  // Volcanoes — block at the mountain base, plus any lava that's reached the ground
+  for (const v of volcanoes) {
+    let x1 = v.cx - v.baseW * 0.5;
+    let x2 = v.cx + v.baseW * 0.5;
+    const tip = lavaTipPos(v);
+    if (!tip.onSlope) x2 = Math.max(x2, tip.x + 10);
+    ranges.push({ x1: x1 - 6, x2: x2 + 6 });
+  }
+  // Floods (water + dam + hills)
+  for (const f of floods) {
+    // Dam itself
+    ranges.push({ x1: f.damX - 24, x2: f.damX + 24 });
+    // Flood zone water (once water is visible)
+    if (f.waterY < groundY() - 4) {
+      ranges.push({ x1: f.x, x2: f.x + f.w });
+    }
+    // Mounds + hills — even when no water, ambulance can't drive over them
+    for (const pl of f.platforms) {
+      if (pl.kind === 'mound' || pl.kind === 'hill') {
+        ranges.push({ x1: pl.x - 5, x2: pl.x + pl.w + 5 });
+      }
+    }
+  }
+  // Active tornadoes (only once they've formed enough to be a real obstacle)
+  for (const t of tornadoes) {
+    if (t.alpha > 0.4) {
+      ranges.push({ x1: t.x - t.radius - 12, x2: t.x + t.radius + 12 });
+    }
+  }
+  return ranges;
+}
+
+function pathClear(fromX, toX) {
+  const lo = Math.min(fromX, toX) - 4;
+  const hi = Math.max(fromX, toX) + 4;
+  for (const r of getBlockedRanges()) {
+    if (r.x1 < hi && r.x2 > lo) return false;
+  }
+  return true;
+}
+
+function updateAmbulance() {
+  if (gameState !== 'playing') { ambulance.vx *= 0.8; return; }
+
+  // --- Unloading: highest priority ---
+  if (ambulance.state === 'unloading') {
+    ambulance.vx = 0;
+    ambulance.unloadDelay--;
+    if (ambulance.passengers.length === 0) {
+      ambulance.state = 'idle';
+      ambulance.sirenOn = false;
+      return;
+    }
+    if (ambulance.unloadDelay <= 0) {
+      const p = ambulance.passengers.shift();
+      p.state = 'safe';
+      p.safeTimer = 60;
+      p.x = ambulance.x + 20;
+      p.y = groundY() - PERSON_H;
+      const reward = p.isVip ? 500 : 100;
+      score += reward;
+      totalRescued++;
+      rescuedThisLevel.push({ name: p.name, color: p.color, isVip: !!p.isVip });
+      floats.push(new FloatText(p.x, p.y - 8, '+' + reward + '!', p.isVip ? '#ffd44a' : '#7eff7e'));
+      playRescue();
+      ambulance.unloadDelay = 30;
+    }
+    return;
+  }
+
+  // --- Reached home with passengers? Begin unloading. ---
+  const atHome = Math.abs(ambulance.x - ambulance.homeX) < 2;
+  if (atHome && ambulance.passengers.length > 0) {
+    ambulance.x = ambulance.homeX;
+    ambulance.vx = 0;
+    ambulance.state = 'unloading';
+    ambulance.unloadDelay = 30;
+    return;
+  }
+
+  // --- Choose a target every frame: nearest reachable waiting person ---
+  const hasCapacity = ambulance.passengers.length < CAGE_CAPACITY * 2;
+  let target = null;
+  if (hasCapacity) {
+    const waiting = people.filter(p => p.state === 'dropped_waiting');
+    let bestDist = Infinity;
+    for (const p of waiting) {
+      const desiredX = p.x - 30;
+      if (!pathClear(ambulance.x, desiredX)) continue;
+      const d = Math.abs(desiredX - ambulance.x);
+      if (d < bestDist) { bestDist = d; target = p; }
+    }
+  }
+
+  if (target) {
+    if (ambulance.target !== target) {
+      ambulance.target = target;
+      if (!ambulance.sirenOn) playSiren();
+      ambulance.sirenOn = true;
+    }
+    ambulance.state = 'driving_to_pickup';
+    const desiredX = target.x - 30;
+    const dx = desiredX - ambulance.x;
+    if (Math.abs(dx) < 1.5) {
+      ambulance.vx = 0;
+      // Pick up target + any other waiting people that are close enough
+      const waiting = people.filter(p => p.state === 'dropped_waiting');
+      for (const p of waiting) {
+        if (Math.abs(p.x - ambulance.x) < 80 && ambulance.passengers.length < CAGE_CAPACITY * 2) {
+          p.state = 'in_ambulance';
+          ambulance.passengers.push(p);
+          playBoard();
+        }
+      }
+      ambulance.target = null;
+    } else {
+      const desiredVx = Math.sign(dx) * Math.min(Math.abs(dx), 2.6);
+      // Frame-by-frame check so a moving tornado / growing lava can stall the ambulance
+      const nextX = ambulance.x + desiredVx;
+      ambulance.vx = pathClear(ambulance.x, nextX) ? desiredVx : 0;
+    }
+    return;
+  }
+
+  // --- No reachable target. Drive home if not there. ---
+  if (!atHome) {
+    const dx = ambulance.homeX - ambulance.x;
+    const desiredVx = Math.sign(dx) * Math.min(Math.abs(dx), 2.4);
+    const nextX = ambulance.x + desiredVx;
+    ambulance.vx = pathClear(ambulance.x, nextX) ? desiredVx : 0;
+    ambulance.state = 'driving_to_home';
+    ambulance.sirenOn = ambulance.passengers.length > 0;
+    return;
+  }
+
+  // At home with no work
+  ambulance.vx = 0;
+  ambulance.state = 'idle';
+  ambulance.sirenOn = false;
+}
+
+// --- Volcano ---
+function drawVolcano(v) {
+  const peakX = v.cx;
+  const baseLeft = v.cx - v.baseW / 2;
+  const baseRight = v.cx + v.baseW / 2;
+  const gy = groundY();
+
+  // Mountain body
+  ctx.beginPath();
+  ctx.moveTo(baseLeft - camera.x, gy);
+  ctx.lineTo(peakX - camera.x, v.peakY);
+  ctx.lineTo(baseRight - camera.x, gy);
+  ctx.closePath();
+  const grad = ctx.createLinearGradient(baseLeft - camera.x, v.peakY, baseRight - camera.x, gy);
+  grad.addColorStop(0, '#6b4030');
+  grad.addColorStop(0.5, '#8a5535');
+  grad.addColorStop(1, '#5a3826');
+  ctx.fillStyle = grad; ctx.fill();
+  ctx.strokeStyle = 'rgba(0,0,0,0.3)'; ctx.lineWidth = 1; ctx.stroke();
+
+  // Highlight ridge
+  ctx.beginPath();
+  ctx.moveTo(peakX - camera.x, v.peakY);
+  ctx.lineTo((baseLeft + v.baseW * 0.55) - camera.x, gy);
+  ctx.strokeStyle = 'rgba(255,200,150,0.35)'; ctx.lineWidth = 2; ctx.stroke();
+
+  // Crater glow
+  ctx.save();
+  ctx.shadowColor = '#ff7733'; ctx.shadowBlur = 24;
+  ctx.beginPath();
+  ctx.ellipse(peakX - camera.x, v.peakY + 6, 22, 8, 0, 0, Math.PI * 2);
+  ctx.fillStyle = '#ffaa33'; ctx.fill();
+  ctx.restore();
+  ctx.beginPath();
+  ctx.ellipse(peakX - camera.x, v.peakY + 6, 14, 5, 0, 0, Math.PI * 2);
+  ctx.fillStyle = '#ffe27a'; ctx.fill();
+
+  // Lava flow (progress-based)
+  if (v.lavaProgress > 0.001) {
+    const tip = lavaTipPos(v);
+    const path = v.path;
+    ctx.save();
+    ctx.shadowColor = '#ff5511'; ctx.shadowBlur = 12;
+
+    const slopeT = tip.slopeT;
+    if (slopeT > 0.01) {
+      const steps = 14;
+      const wPeak = 4, wBase = 14;
+      ctx.fillStyle = '#ff6022';
+      ctx.beginPath();
+      for (let i = 0; i <= steps; i++) {
+        const t = (i / steps) * slopeT;
+        const wob = Math.sin(Date.now() * 0.005 + i * 0.7 + v.cx) * 3;
+        const halfW = (wPeak + (wBase - wPeak) * t) / 2;
+        const x = path.peakX + (path.baseX - path.peakX) * t - halfW + wob;
+        const y = path.peakY + (path.baseY - path.peakY) * t;
+        if (i === 0) ctx.moveTo(x - camera.x, y); else ctx.lineTo(x - camera.x, y);
+      }
+      for (let i = steps; i >= 0; i--) {
+        const t = (i / steps) * slopeT;
+        const wob = Math.sin(Date.now() * 0.005 + i * 0.7 + 1.5 + v.cx) * 3;
+        const halfW = (wPeak + (wBase - wPeak) * t) / 2;
+        const x = path.peakX + (path.baseX - path.peakX) * t + halfW + wob;
+        const y = path.peakY + (path.baseY - path.peakY) * t;
+        ctx.lineTo(x - camera.x, y);
+      }
+      ctx.closePath(); ctx.fill();
+      // Inner brighter band
+      ctx.fillStyle = '#ffb24a';
+      ctx.beginPath();
+      for (let i = 0; i <= steps; i++) {
+        const t = (i / steps) * slopeT;
+        const x = path.peakX + (path.baseX - path.peakX) * t;
+        const y = path.peakY + (path.baseY - path.peakY) * t;
+        if (i === 0) ctx.moveTo(x - camera.x - 1.5, y); else ctx.lineTo(x - camera.x - 1.5, y);
+      }
+      for (let i = steps; i >= 0; i--) {
+        const t = (i / steps) * slopeT;
+        const x = path.peakX + (path.baseX - path.peakX) * t;
+        const y = path.peakY + (path.baseY - path.peakY) * t;
+        ctx.lineTo(x - camera.x + 1.5, y);
+      }
+      ctx.closePath(); ctx.fill();
+      if (tip.onSlope) {
+        ctx.fillStyle = '#ffd566';
+        ctx.beginPath();
+        ctx.arc(tip.x - camera.x, tip.y, 5, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+    if (!tip.onSlope) {
+      const poolStartX = path.baseX, poolEndX = tip.x;
+      ctx.fillStyle = '#ff6022';
+      ctx.beginPath();
+      ctx.moveTo(poolStartX - camera.x, gy);
+      const segs = 24;
+      for (let i = 0; i <= segs; i++) {
+        const t = i / segs;
+        const x = poolStartX + t * (poolEndX - poolStartX);
+        const wob = Math.sin(Date.now() * 0.005 + t * 12 + v.cx) * 2;
+        const y = gy - 6 + wob;
+        ctx.lineTo(x - camera.x, y);
+      }
+      ctx.lineTo(poolEndX - camera.x, gy);
+      ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#ffb24a';
+      ctx.beginPath();
+      ctx.moveTo(poolStartX + 4 - camera.x, gy - 1);
+      for (let i = 0; i <= segs; i++) {
+        const t = i / segs;
+        const x = poolStartX + t * (poolEndX - poolStartX);
+        const wob = Math.sin(Date.now() * 0.005 + t * 12 + 1.5 + v.cx) * 1.5;
+        const y = gy - 4 + wob;
+        ctx.lineTo(x - camera.x, y);
+      }
+      ctx.lineTo(poolEndX - 4 - camera.x, gy - 1);
+      ctx.closePath(); ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
+function updateVolcanoes() {
+  if (gameState !== 'playing') return;
+  // 1) Per-volcano updates (lava progress, particles, eruptions)
+  for (const v of volcanoes) {
+    v.lavaProgress = Math.min(1, levelTimer / level.config.duration);
+    if (Math.random() < 0.3) {
+      spawnParticle({
+        x: v.cx + (Math.random() - 0.5) * 14,
+        y: v.peakY + 4,
+        vx: (Math.random() - 0.5) * 0.6,
+        vy: -1 - Math.random() * 1.5,
+        gravity: -0.005,
+        life: 1, decay: 0.012,
+        size: 5 + Math.random() * 4,
+        color: 'rgba(180,150,130,0.6)', shape: 'circle',
+      });
+    }
+    const tip = lavaTipPos(v);
+    if (Math.random() < 0.3) {
+      spawnParticle({
+        x: tip.x, y: tip.y - 4,
+        vx: (Math.random() - 0.5) * 1.2,
+        vy: -1 - Math.random() * 1.2,
+        gravity: 0.12,
+        life: 1, decay: 0.04,
+        size: 2 + Math.random() * 2,
+        color: '#ff8833', shape: 'circle',
+      });
+    }
+    v.nextBigErupt--;
+    if (v.nextBigErupt <= 0) {
+      v.nextBigErupt = 360 + Math.random() * 240;
+      playRumble();
+      for (let i = 0; i < 16; i++) {
+        spawnParticle({
+          x: v.cx + (Math.random() - 0.5) * 16,
+          y: v.peakY + 4,
+          vx: (Math.random() - 0.5) * 6,
+          vy: -4 - Math.random() * 6,
+          gravity: 0.2,
+          life: 1, decay: 0.012,
+          size: 4 + Math.random() * 4,
+          color: '#ff7733', shape: 'circle',
+        });
+      }
+      // Volcanic bombs hurled out of the crater
+      const bombCount = 3 + Math.floor(Math.random() * 3);
+      for (let i = 0; i < bombCount; i++) spawnVolcanicBomb(v);
+      // Screen shake on big eruption
+      screenShakeFrames = 32;
+      screenShakeMag = 7;
+    }
+  }
+  // 2) Burn check — based on PHYSICAL position, not threatRef. A person is only
+  //    burned if (a) they are on the ground (not on a roof/dam/hill), and (b)
+  //    they are downstream of some volcano whose lava has reached their x.
+  for (const p of people) {
+    if (p.state !== 'idle' && p.state !== 'boarding' && p.state !== 'dropped_waiting') continue;
+    const onGround = (p.y + PERSON_H >= groundY() - 5);
+    if (!onGround) { p.inDanger = false; continue; }
+    let inDanger = false, burned = false;
+    for (const v of volcanoes) {
+      const tip = lavaTipPos(v);
+      if (tip.onSlope) continue;
+      const baseRight = v.cx + v.baseW * 0.5;
+      if (p.x <= baseRight) continue;       // upstream / under the mountain — safe from this volcano
+      if (p.x <= tip.x) { burned = true; break; }
+      if (p.x - tip.x < 30) inDanger = true;
+    }
+    p.inDanger = inDanger;
+    if (burned) burnPerson(p);
+  }
+}
+function burnPerson(p) {
+  for (let i = 0; i < 14; i++) {
+    spawnParticle({
+      x: p.x + (Math.random() - 0.5) * 8,
+      y: p.y + 4 + Math.random() * 8,
+      vx: (Math.random() - 0.5) * 2,
+      vy: -1 - Math.random() * 2,
+      gravity: -0.01,
+      life: 1, decay: 0.025,
+      size: 3 + Math.random() * 3,
+      color: ['#ff5522', '#ffaa33', '#ffd566'][i % 3], shape: 'circle',
+    });
+  }
+  losePerson(p, '🔥');
+}
+
+// --- Tornado ---
+function drawTornado(t) {
+  if (t.alpha < 0.02) return;
+  const tx = t.x - camera.x;
+  const gy = groundY();
+  const top = gy - 240;
+  ctx.save();
+  const seg = 14;
+  for (let i = 0; i < seg; i++) {
+    const u = i / (seg - 1);
+    const r = 20 + u * t.radius * 0.9;
+    const cy = gy - 4 - (1 - u) * (gy - top - 4);
+    const wob = Math.sin(t.phase * 2 + i * 0.5) * 6;
+    ctx.globalAlpha = (0.55 + (1 - u) * 0.25) * t.alpha;
+    ctx.fillStyle = i < seg / 2 ? '#5a5a64' : '#7a7a88';
+    ctx.beginPath();
+    ctx.ellipse(tx + wob, cy, r, r * 0.35, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = t.alpha;
+  for (let i = 0; i < 18; i++) {
+    const a = t.phase * 4 + i;
+    const u = (i / 18);
+    const cy = gy - 4 - u * 220;
+    const r = 20 + u * t.radius * 0.9;
+    const wob = Math.sin(t.phase * 2 + u * 6) * 6;
+    const dx = tx + wob + Math.cos(a) * r;
+    const dy = cy + Math.sin(a) * r * 0.3;
+    ctx.fillStyle = ['#3a2a1a', '#6b5238', '#888', '#5a4a30'][i % 4];
+    ctx.fillRect(dx - 2, dy - 2, 4, 4);
+  }
+  ctx.globalAlpha = 0.85 * t.alpha;
+  ctx.fillStyle = '#4a4a55';
+  ctx.beginPath(); ctx.ellipse(tx, top, 70, 18, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#5e5e6c';
+  ctx.beginPath(); ctx.ellipse(tx - 18, top - 8, 30, 14, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(tx + 22, top - 6, 32, 14, 0, 0, Math.PI * 2); ctx.fill();
+  // Dust at base
+  ctx.globalAlpha = t.alpha;
+  ctx.fillStyle = 'rgba(140,120,100,0.55)';
+  ctx.beginPath(); ctx.ellipse(tx, gy - 2, t.radius * 1.3, 10, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function updateTornadoes() {
+  if (gameState !== 'playing') return;
+  for (const t of tornadoes) {
+    t.phase += 0.12;
+    t.age++;
+    if (t.age < t.formFrames) {
+      t.alpha = t.age / t.formFrames;
+      // dust
+      if (Math.random() < 0.4) {
+        spawnParticle({
+          x: t.x + (Math.random() - 0.5) * t.radius,
+          y: groundY() - 2,
+          vx: (Math.random() - 0.5) * 1.5, vy: -0.5 - Math.random(),
+          gravity: 0.05, life: 1, decay: 0.03,
+          size: 2 + Math.random() * 2,
+          color: 'rgba(150,130,110,0.6)', shape: 'circle',
+        });
+      }
+      // No threats yet
+      for (const p of people) if (p.threatRef.type === 'tornado' && tornadoes[p.threatRef.ti] === t) p.inDanger = false;
+      continue;
+    }
+    t.alpha = 1;
+    // Sweep
+    const dx = t.targetX - t.x;
+    if (Math.abs(dx) < 1) {
+      t.targetX = (Math.abs(t.x - t.sweepLeft) < 5) ? t.sweepRight : t.sweepLeft;
+    } else {
+      t.x += Math.sign(dx) * t.speed;
+    }
+    // Suck check
+    for (const p of people) {
+      if (p.state !== 'idle' && p.state !== 'boarding' && p.state !== 'dropped_waiting') continue;
+      if (p.threatRef.type !== 'tornado') continue;
+      if (tornadoes[p.threatRef.ti] !== t) continue;
+      const ddx = p.x - t.x;
+      p.inDanger = Math.abs(ddx) < t.radius * 1.6;
+      if (Math.abs(ddx) < t.radius * 0.7) suckPerson(p);
+    }
+    // Dust
+    if (Math.random() < 0.3) {
+      spawnParticle({
+        x: t.x + (Math.random() - 0.5) * t.radius,
+        y: groundY() - 2,
+        vx: (Math.random() - 0.5) * 3, vy: -1 - Math.random() * 2,
+        gravity: 0.05, life: 1, decay: 0.025,
+        size: 3 + Math.random() * 2,
+        color: 'rgba(150,130,110,0.7)', shape: 'circle',
+      });
+    }
+    // Occasionally hurl wood debris out of the funnel
+    if (Math.random() < 0.012) spawnTornadoDebris(t);
+  }
+}
+function suckPerson(p) {
+  for (let i = 0; i < 12; i++) {
+    spawnParticle({
+      x: p.x, y: p.y,
+      vx: Math.cos(i / 12 * Math.PI * 2) * 3,
+      vy: -2 - Math.random() * 3,
+      gravity: -0.05,
+      life: 1, decay: 0.025,
+      size: 3 + Math.random() * 2,
+      color: '#5a5a64', shape: 'circle',
+    });
+  }
+  losePerson(p, '💨');
+}
+
+// --- Flood ---
+function drawFlood(f) {
+  // Houses + mounds get drawn FIRST so the rising water visibly covers their bases
+  for (const pl of f.platforms) {
+    if (pl.kind !== 'hill') drawPlatform(pl);
+  }
+
+  // Water surface
+  if (f.waterY < groundY()) {
+    const fx0 = f.x, fx1 = f.x + f.w;
+    ctx.save();
+    const wg = ctx.createLinearGradient(0, f.waterY, 0, H);
+    wg.addColorStop(0, 'rgba(70,140,220,0.78)');
+    wg.addColorStop(1, 'rgba(20,60,120,0.85)');
+    ctx.fillStyle = wg;
+    ctx.beginPath();
+    const segs = 60;
+    ctx.moveTo(fx0 - camera.x, H);
+    for (let i = 0; i <= segs; i++) {
+      const t = i / segs;
+      const x = fx0 + t * (fx1 - fx0);
+      const wave = Math.sin(f.wavePhase + t * 18) * 3 + Math.sin(f.wavePhase * 1.7 + t * 9) * 2;
+      ctx.lineTo(x - camera.x, f.waterY + wave);
+    }
+    ctx.lineTo(fx1 - camera.x, H);
+    ctx.closePath(); ctx.fill();
+    // Highlight ripples
+    ctx.strokeStyle = 'rgba(255,255,255,0.5)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let i = 0; i <= segs; i++) {
+      const t = i / segs;
+      const x = fx0 + t * (fx1 - fx0);
+      const wave = Math.sin(f.wavePhase + t * 18) * 3 + Math.sin(f.wavePhase * 1.7 + t * 9) * 2;
+      const y = f.waterY + wave;
+      if (i === 0) ctx.moveTo(x - camera.x, y); else ctx.lineTo(x - camera.x, y);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Hills draw AFTER the water so they visually contain the flood on the side
+  // opposite the dam — no more wall-of-water on the right edge.
+  for (const pl of f.platforms) {
+    if (pl.kind === 'hill') drawPlatform(pl);
+  }
+}
+function drawPlatform(pl) {
+  const x = pl.x - camera.x;
+  if (pl.kind === 'house' || pl.kind === 'house_tall') {
+    ctx.fillStyle = '#e6d4a8';
+    ctx.fillRect(x, pl.y, pl.w, pl.h);
+    ctx.fillStyle = pl.kind === 'house_tall' ? '#a04030' : '#7a4030';
+    ctx.beginPath();
+    ctx.moveTo(x - 6, pl.y);
+    ctx.lineTo(x + pl.w / 2, pl.y - 22);
+    ctx.lineTo(x + pl.w + 6, pl.y);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#7ec1f0';
+    ctx.fillRect(x + pl.w * 0.2, pl.y + 8, pl.w * 0.25, 14);
+    ctx.fillRect(x + pl.w * 0.55, pl.y + 8, pl.w * 0.25, 14);
+    if (pl.kind === 'house_tall') {
+      ctx.fillRect(x + pl.w * 0.2, pl.y + 36, pl.w * 0.25, 14);
+      ctx.fillRect(x + pl.w * 0.55, pl.y + 36, pl.w * 0.25, 14);
+    }
+    ctx.fillStyle = '#5a3a1a';
+    ctx.fillRect(x + pl.w / 2 - 8, pl.y + pl.h - 22, 16, 22);
+  } else if (pl.kind === 'mound') {
+    ctx.fillStyle = '#6e9c5e';
+    ctx.beginPath();
+    ctx.ellipse(x + pl.w / 2, pl.y + pl.h, pl.w / 2 + 4, pl.h, 0, Math.PI, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#5a8650';
+    ctx.beginPath();
+    ctx.ellipse(x + pl.w / 2, pl.y + pl.h, pl.w / 2 - 6, pl.h - 4, 0, Math.PI, Math.PI * 2);
+    ctx.fill();
+  } else if (pl.kind === 'hill') {
+    // Tall rocky hill — bounds the flood opposite the dam
+    const cx = x + pl.w / 2;
+    const baseY = pl.y + pl.h;
+    // Outer rocky body
+    ctx.fillStyle = '#8a7a5a';
+    ctx.beginPath();
+    ctx.ellipse(cx, baseY, pl.w / 2 + 4, pl.h, 0, Math.PI, Math.PI * 2);
+    ctx.fill();
+    // Inner darker rock
+    ctx.fillStyle = '#6a5a3a';
+    ctx.beginPath();
+    ctx.ellipse(cx, baseY, pl.w / 2 - 8, pl.h - 4, 0, Math.PI, Math.PI * 2);
+    ctx.fill();
+    // Snow cap
+    ctx.fillStyle = '#fafafa';
+    ctx.beginPath();
+    ctx.ellipse(cx, pl.y + 10, pl.w * 0.25, 8, 0, Math.PI, Math.PI * 2);
+    ctx.fill();
+    // A few pine trees for variety
+    for (let i = 0; i < 3; i++) {
+      const tx = cx + (i - 1) * (pl.w * 0.2);
+      const ty = pl.y + pl.h * (0.55 + i * 0.05);
+      ctx.fillStyle = '#3a2a1a';
+      ctx.fillRect(tx - 1, ty - 6, 2, 6);
+      ctx.fillStyle = '#2a6a3a';
+      ctx.beginPath();
+      ctx.moveTo(tx - 5, ty - 4);
+      ctx.lineTo(tx, ty - 14);
+      ctx.lineTo(tx + 5, ty - 4);
+      ctx.closePath(); ctx.fill();
+    }
+  }
+}
+
+function drawDam(f) {
+  const damW = 36;
+  const damH = DAM_HEIGHT;
+  const damTop = groundY() - damH;
+  const x = f.damX - damW / 2 - camera.x;
+  // Body
+  ctx.fillStyle = '#a4a4a8';
+  ctx.fillRect(x, damTop, damW, damH);
+  const gg = ctx.createLinearGradient(x, damTop, x + damW, damTop);
+  gg.addColorStop(0, 'rgba(255,255,255,0.18)');
+  gg.addColorStop(0.4, 'rgba(0,0,0,0)');
+  gg.addColorStop(1, 'rgba(0,0,0,0.2)');
+  ctx.fillStyle = gg; ctx.fillRect(x, damTop, damW, damH);
+  ctx.fillStyle = 'rgba(0,0,0,0.2)';
+  for (let i = 0; i < 6; i++) ctx.fillRect(x, damTop + 30 + i * 42, damW, 1.5);
+  ctx.fillStyle = '#7d7d82';
+  ctx.fillRect(x - 4, damTop, damW + 8, 8);
+  ctx.fillStyle = '#666';
+  for (let i = 0; i < 5; i++) ctx.fillRect(x + 2 + i * (damW - 4) / 4, damTop - 10, 2, 10);
+  ctx.fillRect(x - 2, damTop - 11, damW + 4, 2);
+  ctx.fillStyle = '#ffd44a';
+  ctx.beginPath();
+  ctx.moveTo(x + damW / 2, damTop + 50);
+  ctx.lineTo(x + damW / 2 - 12, damTop + 72);
+  ctx.lineTo(x + damW / 2 + 12, damTop + 72);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = '#222'; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.fillStyle = '#222';
+  ctx.font = "bold 14px 'Comic Sans MS', cursive";
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('!', x + damW / 2, damTop + 64);
+  ctx.fillStyle = '#fff';
+  ctx.font = "bold 11px 'Comic Sans MS', cursive";
+  ctx.fillText('DAM', x + damW / 2, damTop + 90);
+  ctx.textBaseline = 'alphabetic';
+  // Cracks that grow over time (visual stress as the level progresses)
+  drawDamCracks(f, x, damTop, damW);
+}
+
+function damRect(f) {
+  return { x: f.damX - 18, y: groundY() - DAM_HEIGHT, w: 36, h: DAM_HEIGHT };
+}
+
+function updateFloods() {
+  if (gameState !== 'playing') return;
+  // 1) Per-flood updates (water rise, splashes)
+  for (const f of floods) {
+    f.wavePhase += 0.12;
+    if (f.waterY > f.targetY) f.waterY -= f.riseRate;
+    if (Math.random() < 0.3) {
+      const x = f.x + Math.random() * f.w;
+      spawnParticle({
+        x, y: f.waterY,
+        vx: (Math.random() - 0.5) * 1, vy: -1 - Math.random(),
+        gravity: 0.1, life: 1, decay: 0.04,
+        size: 1.5 + Math.random() * 1.5,
+        color: 'rgba(220,240,255,0.8)', shape: 'circle',
+      });
+    }
+  }
+  // 2) Drown check — based on PHYSICAL position. A person is only drowned if
+  //    they are physically inside a flood's x range AND the water has risen
+  //    above their feet. Anyone on a dam, tall building, or hill is safe.
+  for (const p of people) {
+    if (p.state !== 'idle' && p.state !== 'boarding' && p.state !== 'dropped_waiting') continue;
+    let inDanger = false, drowned = false;
+    for (const f of floods) {
+      if (p.x < f.x || p.x > f.x + f.w) continue;
+      const personFeetY = p.y + PERSON_H;
+      // Drown only when the water has actually risen above the person's body
+      // (waist-deep). Surface "at feet" is just inDanger, not drowning.
+      if (f.waterY <= personFeetY - 14) { drowned = true; break; }
+      if (f.waterY <= personFeetY + 4)  inDanger = true;
+    }
+    p.inDanger = inDanger;
+    if (drowned) drownPerson(p);
+  }
+}
+function drownPerson(p) {
+  for (let i = 0; i < 12; i++) {
+    spawnParticle({
+      x: p.x + (Math.random() - 0.5) * 6, y: p.y + PERSON_H,
+      vx: (Math.random() - 0.5) * 3, vy: -1 - Math.random() * 2,
+      gravity: 0.15, life: 1, decay: 0.035,
+      size: 2 + Math.random() * 2,
+      color: 'rgba(200,230,255,0.9)', shape: 'circle',
+    });
+  }
+  losePerson(p, '💧');
+}
+
+function losePerson(p, emoji) {
+  hearts--;
+  lostThisLevel++;
+  playHurt();
+  floats.push(new FloatText(p.x, p.y - 10, emoji + ' -1', '#ff5566'));
+  people = people.filter(x => x.id !== p.id);
+  if (hearts <= 0 && gameState === 'playing') {
+    gameState = 'gameover';
+    stateTimer = 0;
+    playGameOver();
+  }
+}
+
+// --- Helicopter ---
+function drawHelicopter() {
+  const hx = heli.x - camera.x;
+  const hy = heli.y + Math.sin(heli.bobPhase) * 1.5;
+  const flash = heli.invuln > 0 && Math.floor(heli.invuln / 4) % 2 === 0;
+
+  ctx.save();
+  ctx.translate(hx, hy);
+  ctx.scale(heli.dir, 1);
+  if (flash) ctx.globalAlpha = 0.5;
+
+  // Tail boom
+  ctx.fillStyle = '#d83030';
+  ctx.beginPath();
+  ctx.moveTo(-10, -2); ctx.lineTo(-44, -4); ctx.lineTo(-44, 2); ctx.lineTo(-10, 4);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#a82020';
+  ctx.beginPath();
+  ctx.moveTo(-44, -4); ctx.lineTo(-50, -14); ctx.lineTo(-40, -4);
+  ctx.closePath(); ctx.fill();
+  // Tail rotor
+  heli.tailRotorPhase += 0.9;
+  ctx.save();
+  ctx.translate(-46, 0);
+  ctx.rotate(heli.tailRotorPhase);
+  ctx.fillStyle = 'rgba(40,40,40,0.85)';
+  ctx.fillRect(-10, -1, 20, 2); ctx.fillRect(-1, -10, 2, 20);
+  ctx.restore();
+
+  // Body
+  ctx.fillStyle = '#e84040';
+  ctx.beginPath();
+  ctx.moveTo(-12, -10); ctx.lineTo(20, -10);
+  ctx.quadraticCurveTo(34, -8, 32, 4);
+  ctx.lineTo(32, 6); ctx.lineTo(-12, 10);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#9bd1f0';
+  ctx.beginPath();
+  ctx.moveTo(14, -8); ctx.lineTo(28, -6);
+  ctx.quadraticCurveTo(32, -2, 30, 4);
+  ctx.lineTo(14, 4); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#fafafa'; ctx.fillRect(-12, -2, 28, 3);
+  ctx.fillStyle = '#fff'; ctx.fillRect(2, -7, 8, 8);
+  ctx.fillStyle = '#d83030';
+  ctx.fillRect(5, -7, 2, 8); ctx.fillRect(2, -4, 8, 2);
+  ctx.strokeStyle = 'rgba(255,255,255,0.5)'; ctx.lineWidth = 1;
+  ctx.strokeRect(-10, -8, 12, 16);
+  // Skids
+  ctx.strokeStyle = '#444'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.moveTo(-10, 12); ctx.lineTo(20, 12); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-6, 10); ctx.lineTo(-8, 12); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(16, 10); ctx.lineTo(18, 12); ctx.stroke();
+  // Winch
+  ctx.fillStyle = '#888'; ctx.fillRect(0, 8, 6, 4);
+  // Main rotor
+  heli.rotorPhase += 1.1;
+  ctx.save();
+  ctx.translate(8, -12);
+  ctx.fillStyle = '#444'; ctx.fillRect(-1, 0, 2, 4);
+  ctx.globalAlpha = 0.5 * (flash ? 1 : 1);
+  ctx.fillStyle = '#222';
+  ctx.beginPath(); ctx.ellipse(0, -1, 36, 2, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.globalAlpha = flash ? 0.5 : 1;
+  ctx.save();
+  ctx.rotate(heli.rotorPhase);
+  ctx.fillStyle = '#1a1a1a';
+  ctx.fillRect(-36, -1, 72, 2);
+  ctx.restore();
+  ctx.restore();
+
+  ctx.restore();
+
+  // Down-wash
+  if (heli.y > groundY() - 220 && Math.random() < 0.4) {
+    spawnParticle({
+      x: heli.x + (Math.random() - 0.5) * 50,
+      y: heli.y + 12,
+      vx: (Math.random() - 0.5) * 3, vy: 1 + Math.random() * 2,
+      gravity: 0.05, life: 1, decay: 0.04,
+      size: 2 + Math.random() * 2,
+      color: 'rgba(220,220,220,0.4)', shape: 'circle',
+    });
+  }
+}
+
+function heliRect() {
+  return { x: heli.x - HELI_W / 2, y: heli.y - HELI_H / 2, w: HELI_W, h: HELI_H };
+}
+
+function checkHeliCollisions() {
+  if (heli.invuln > 0) return;
+  const r = heliRect();
+  // Volcanoes — point-in-triangle for several heli sample points
+  for (const v of volcanoes) {
+    const x1 = v.cx - v.baseW / 2, y1 = groundY();
+    const x2 = v.cx, y2 = v.peakY;
+    const x3 = v.cx + v.baseW / 2, y3 = groundY();
+    const samples = [
+      [r.x, r.y], [r.x + r.w, r.y],
+      [r.x, r.y + r.h], [r.x + r.w, r.y + r.h],
+      [r.x + r.w / 2, r.y + r.h / 2],
+    ];
+    for (const [sx, sy] of samples) {
+      if (pointInTriangle(sx, sy, x1, y1, x2, y2, x3, y3)) {
+        return onHeliHit(v.cx, v.peakY + 50);
+      }
+    }
+  }
+  // Houses (in floods)
+  for (const f of floods) {
+    for (const pl of f.platforms) {
+      if (pl.kind === 'house' || pl.kind === 'house_tall') {
+        // House body rect (excludes roof — roof shouldn't damage either though for simplicity include)
+        const houseBox = { x: pl.x, y: pl.y - 22, w: pl.w, h: pl.h + 22 };
+        if (rectOverlap(r, houseBox)) return onHeliHit(pl.x + pl.w / 2, pl.y + pl.h / 2);
+      }
+    }
+    // Dam
+    const dr = damRect(f);
+    if (rectOverlap(r, dr)) return onHeliHit(dr.x + dr.w / 2, dr.y + dr.h / 2);
+  }
+  // Hospital
+  const hr = hospitalRect();
+  if (rectOverlap(r, hr)) return onHeliHit(hr.x + hr.w / 2, hr.y + hr.h / 2);
+}
+
+function onHeliHit(cx, cy) {
+  hearts--;
+  heli.invuln = HELI_INVULN_FRAMES;
+  // Push helicopter away from collision center
+  const dx = heli.x - cx, dy = heli.y - cy;
+  const d = Math.hypot(dx, dy) || 1;
+  heli.vx = (dx / d) * 6;
+  heli.vy = (dy / d) * 5 - 2;
+  playHurt();
+  floats.push(new FloatText(heli.x, heli.y - 28, '💥 -1 ❤', '#ff5566'));
+  for (let i = 0; i < 8; i++) {
+    spawnParticle({
+      x: heli.x, y: heli.y,
+      vx: (Math.random() - 0.5) * 5, vy: (Math.random() - 0.5) * 5,
+      gravity: 0.08, life: 1, decay: 0.03,
+      size: 2 + Math.random() * 2,
+      color: '#ffaa44', shape: 'circle',
+    });
+  }
+  if (hearts <= 0 && gameState === 'playing') {
+    gameState = 'gameover';
+    stateTimer = 0;
+    playGameOver();
+  }
+}
+
+function updateHelicopter() {
+  // Lock horizontal/vertical movement when cage is extended
+  const cageDown = cage.cableLength > 4;
+
+  let ax = 0, ay = 0;
+  if (!cageDown) {
+    if (isLeft())  ax -= 1;
+    if (isRight()) ax += 1;
+    if (isUp())    ay -= 1;
+    if (isDown())  ay += 1;
+    if (ax !== 0 && ay !== 0) { ax *= 0.707; ay *= 0.707; }
+  }
+
+  if (cageDown) {
+    // Smoothly stop
+    heli.vx *= 0.7;
+    heli.vy *= 0.7;
+    if (Math.abs(heli.vx) < 0.05) heli.vx = 0;
+    if (Math.abs(heli.vy) < 0.05) heli.vy = 0;
+  } else {
+    const spdMul = speedBoost > 0 ? 1.7 : 1;
+    heli.vx += (ax * HELI_SPEED * spdMul - heli.vx) * 0.12;
+    heli.vy += (ay * HELI_SPEED * spdMul - heli.vy) * 0.15;
+    if (Math.abs(heli.vx) < 0.05) heli.vx = 0;
+    if (Math.abs(heli.vy) < 0.05) heli.vy = 0;
+  }
+
+  heli.x += heli.vx;
+  heli.y += heli.vy;
+
+  if (heli.vx > 0.5) heli.dir = 1;
+  else if (heli.vx < -0.5) heli.dir = -1;
+
+  const minY = 30;
+  const maxY = groundY() - 30;
+  heli.x = Math.max(20, Math.min(WORLD_W - 20, heli.x));
+  heli.y = Math.max(minY, Math.min(maxY, heli.y));
+
+  heli.bobPhase += 0.15;
+  if (heli.invuln > 0) heli.invuln--;
+
+  const intensity = 0.04 + Math.min(0.05, (Math.abs(heli.vx) + Math.abs(heli.vy)) * 0.01);
+  setRotorVolume(intensity);
+
+  checkHeliCollisions();
+}
+
+// --- Cage / cable ---
+function drawCageAndCable() {
+  const ax = heli.x;
+  const ay = heli.y + 12;
+  const cx = cage.x;
+  const cy = cage.y;
+  ctx.save();
+  ctx.strokeStyle = '#ddd'; ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(ax - camera.x, ay);
+  ctx.lineTo(cx - camera.x, cy);
+  ctx.stroke();
+  ctx.restore();
+
+  if (cage.cableLength < 4) return;
+
+  ctx.save();
+  ctx.translate(cx - camera.x, cy);
+  ctx.fillStyle = '#888'; ctx.fillRect(-3, -4, 6, 4);
+  ctx.fillStyle = '#ffd44a'; ctx.fillRect(-CAGE_W / 2, 0, CAGE_W, CAGE_H);
+  ctx.fillStyle = '#b88a18';
+  ctx.fillRect(-CAGE_W / 2, 0, CAGE_W, 3);
+  ctx.fillRect(-CAGE_W / 2, CAGE_H - 3, CAGE_W, 3);
+  ctx.fillStyle = '#3a2a10';
+  ctx.fillRect(-CAGE_W / 2 + 3, 3, CAGE_W - 6, CAGE_H - 6);
+  ctx.strokeStyle = '#ffe488'; ctx.lineWidth = 1.5;
+  for (let i = 0; i < 5; i++) {
+    const xx = -CAGE_W / 2 + 4 + i * (CAGE_W - 8) / 4;
+    ctx.beginPath();
+    ctx.moveTo(xx, 3); ctx.lineTo(xx, CAGE_H - 3);
+    ctx.stroke();
+  }
+  // Passengers (heads)
+  for (let i = 0; i < cage.passengers.length; i++) {
+    const p = cage.passengers[i];
+    const hx = -CAGE_W / 2 + 6 + (i % 4) * 6.5;
+    ctx.fillStyle = p.color.skin;
+    ctx.beginPath(); ctx.arc(hx, 10, 3, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = p.color.hair;
+    ctx.beginPath(); ctx.arc(hx, 8, 3, Math.PI, Math.PI * 2); ctx.fill();
+  }
+  if (cage.passengers.length > 0) {
+    ctx.font = "bold 12px 'Comic Sans MS', cursive";
+    ctx.fillStyle = '#fff'; ctx.textAlign = 'center';
+    ctx.shadowColor = 'rgba(0,0,0,0.6)'; ctx.shadowBlur = 3;
+    ctx.fillText(cage.passengers.length + '/' + CAGE_CAPACITY, 0, CAGE_H + 14);
+  }
+  // Open indicator
+  const onSomething = cage.cableLength > 4 && cageRestingOnSurface();
+  if (onSomething && cage.passengers.length < CAGE_CAPACITY) {
+    ctx.font = "bold 18px 'Comic Sans MS', cursive";
+    const pulse = 0.7 + 0.3 * Math.sin(Date.now() * 0.01);
+    ctx.fillStyle = `rgba(255,240,140,${pulse})`;
+    ctx.shadowColor = '#ffaa33'; ctx.shadowBlur = 8;
+    ctx.textAlign = 'center';
+    ctx.fillText('↓', 0, -8);
+  }
+  ctx.restore();
+}
+
+// Find a free x near targetX so dropped people don't stack on top of each other.
+// Limits the search range when on an elevated surface (dam/roof) so they don't
+// get placed off the edge.
+function findDropSpot(targetX, cageY) {
+  const minDist = 18;
+  const step = 18;
+  const onElevated = cageY < groundY() - CAGE_H - 30;
+  const maxOffset = onElevated ? 18 : 126; // dam ≈ 36 wide → ±18; ground unrestricted
+  const dropY = (cageY + CAGE_H) - PERSON_H;
+  for (let offset = 0; offset <= maxOffset; offset += step) {
+    const signs = (offset === 0) ? [1] : [1, -1];
+    for (const sign of signs) {
+      const x = targetX + sign * offset;
+      let free = true;
+      for (const p of people) {
+        if (p.state !== 'dropped_waiting' && p.state !== 'idle' && p.state !== 'boarding') continue;
+        // Same-surface check: only count people at roughly the same y
+        if (Math.abs(p.y - dropY) > 24) continue;
+        if (Math.abs(p.x - x) < minDist) { free = false; break; }
+      }
+      if (free) return x;
+    }
+  }
+  return targetX;
+}
+
+function cageRestingOnSurface() {
+  // Cage bottom on ground OR on top of a flood platform OR on the dam
+  if (cage.y + CAGE_H >= groundY() - 1) return true;
+  for (const f of floods) {
+    for (const pl of f.platforms) {
+      if (cage.x > pl.x - 4 && cage.x < pl.x + pl.w + 4) {
+        if (cage.y + CAGE_H >= pl.y - 1) return true;
+      }
+    }
+    // Dam top is also a valid resting surface (so DROP works there)
+    if (cage.x > f.damX - 22 && cage.x < f.damX + 22) {
+      const damTopY = groundY() - DAM_HEIGHT;
+      if (cage.y + CAGE_H >= damTopY - 1) return true;
+    }
+  }
+  return false;
+}
+
+function updateCage() {
+  // Extend / retract
+  if (isCage()) {
+    cage.cableLength = Math.min(CABLE_MAX, cage.cableLength + CABLE_SPEED);
+    if (Math.random() < 0.15) playWinch();
+  } else {
+    cage.cableLength = Math.max(0, cage.cableLength - CABLE_SPEED * 1.4);
+  }
+
+  // Pendulum (mostly inactive when heli is locked, since heli.vx=0)
+  const targetAngle = Math.atan(-heli.vx / 22);
+  cage.angVel += (targetAngle - cage.angle) * 0.05;
+  cage.angVel *= 0.92;
+  cage.angle += cage.angVel;
+  cage.angle = Math.max(-0.6, Math.min(0.6, cage.angle));
+
+  const ax = heli.x, ay = heli.y + 12;
+  cage.x = ax + Math.sin(cage.angle) * cage.cableLength;
+  cage.y = ay + Math.cos(cage.angle) * cage.cableLength;
+
+  // Cage rests ON TOP of ground (cage bottom = ground)
+  const groundTopY = groundY() - CAGE_H;
+  if (cage.y > groundTopY) {
+    cage.y = groundTopY;
+    cage.x = ax + Math.sin(cage.angle) * Math.max(0, cage.y - ay);
+  }
+  // Cage rests on top of platforms in floods
+  for (const f of floods) {
+    for (const pl of f.platforms) {
+      if (cage.x > pl.x - 4 && cage.x < pl.x + pl.w + 4) {
+        const top = pl.y - CAGE_H;
+        if (cage.y > top) cage.y = top;
+      }
+    }
+    // Cage can also rest on top of the dam (a valid drop spot)
+    if (cage.x > f.damX - 22 && cage.x < f.damX + 22) {
+      const damTopY = groundY() - DAM_HEIGHT;
+      const top = damTopY - CAGE_H;
+      if (cage.y > top) cage.y = top;
+    }
+  }
+
+  // --- Auto-deliver in safety zone (passengers walk to ambulance / safe) ---
+  cageDeliverDelay--;
+  const cageOnSurface = cageRestingOnSurface();
+  const cageInSafetyZone = (cage.x > SAFETY_ZONE.x && cage.x < SAFETY_ZONE.x + SAFETY_ZONE.w);
+
+  if (cage.passengers.length > 0 && cageOnSurface && cageInSafetyZone && cageDeliverDelay <= 0) {
+    const p = cage.passengers.shift();
+    p.state = 'unloading';
+    p.x = cage.x;
+    p.y = groundY() - PERSON_H;
+    p.targetX = ambulance.x + 30; // walk to ambulance
+    const reward = p.isVip ? 500 : 100;
+    score += reward;
+    totalRescued++;
+    rescuedThisLevel.push({ name: p.name, color: p.color, isVip: !!p.isVip });
+    floats.push(new FloatText(cage.x, cage.y - 6, '+' + reward + '!', p.isVip ? '#ffd44a' : '#7eff7e'));
+    playSiren();
+    cageDeliverDelay = 30;
+  }
+
+  // --- Manual drop (DROP key) — release one passenger to wait for ambulance ---
+  cageDropDelay--;
+  if (cage.passengers.length > 0 && cageOnSurface && !cageInSafetyZone &&
+      isDrop() && cageDropDelay <= 0) {
+    const p = cage.passengers.shift();
+    p.state = 'dropped_waiting';
+    // Cooldown: long enough to drop a full cage and lift off so they don't re-board immediately
+    p.dropCooldown = 360; // 6 seconds
+    // Place them on the surface at the nearest free spot near the cage
+    const surfaceY = (cage.y + CAGE_H) - PERSON_H;
+    p.y = surfaceY;
+    p.x = findDropSpot(cage.x, cage.y);
+    p.homeX = p.x; p.homeY = p.y;
+    p.targetX = p.x; p.targetY = p.y;
+    floats.push(new FloatText(p.x, p.y - 6, '🚶 wait!', '#88c0ff'));
+    cageDropDelay = 28;
+    playBoard();
+  }
+}
+
+// --- Person update (idle/board/in_cage/dropped_waiting/unloading/safe) ---
+function updatePeople() {
+  const cageOnSurface = cage.cableLength > 4 && cageRestingOnSurface();
+
+  for (const p of people) {
+    if (p.state === 'idle' || p.state === 'dropped_waiting') {
+      // Tick down post-drop cooldown
+      if (p.dropCooldown > 0) p.dropCooldown--;
+      // If cage is on surface near them and has room, walk in (unless cooling down from a drop)
+      if (p.dropCooldown <= 0 && cageOnSurface && cage.passengers.length < CAGE_CAPACITY) {
+        const dx = cage.x - p.x;
+        // Vertical: cage bottom should be near person feet
+        const cageBottom = cage.y + CAGE_H;
+        const personFeet = p.y + PERSON_H;
+        const verticalOk = Math.abs(personFeet - cageBottom) < 30;
+        if (Math.abs(dx) < PICKUP_RADIUS && verticalOk) {
+          p.preBoardingState = p.state; // remember so we can revert correctly
+          p.state = 'boarding';
+          p.targetX = cage.x;
+          p.dir = dx > 0 ? 1 : -1;
+        }
+      }
+    } else if (p.state === 'boarding') {
+      const cageStillThere = cage.cableLength > 4 && cageRestingOnSurface();
+      if (!cageStillThere) {
+        // Cage moved; revert to whichever state they were in before boarding
+        p.state = p.preBoardingState || 'idle';
+        continue;
+      }
+      p.targetX = cage.x;
+      const dx = p.targetX - p.x;
+      if (Math.abs(dx) > 1) {
+        p.x += Math.sign(dx) * Math.min(Math.abs(dx), PERSON_WALK_SPEED);
+        p.dir = dx > 0 ? 1 : -1;
+      } else if (cage.passengers.length < CAGE_CAPACITY) {
+        p.state = 'in_cage';
+        cage.passengers.push(p);
+        playBoard();
+        floats.push(new FloatText(cage.x, cage.y - 6, 'In!', '#ffd44a'));
+      } else {
+        p.state = p.preBoardingState || 'idle';
+      }
+    } else if (p.state === 'unloading') {
+      // Walk to ambulance area
+      const dx = p.targetX - p.x;
+      if (Math.abs(dx) > 1) {
+        p.x += Math.sign(dx) * Math.min(Math.abs(dx), PERSON_WALK_SPEED * 1.2);
+        p.dir = dx > 0 ? 1 : -1;
+      } else {
+        p.state = 'safe';
+        p.safeTimer = 60;
+        playRescue();
+      }
+    } else if (p.state === 'safe') {
+      p.safeTimer--;
+      if (p.safeTimer <= 0) {
+        for (let i = 0; i < 6; i++) {
+          spawnParticle({
+            x: p.x, y: p.y,
+            vx: (Math.random() - 0.5) * 1.5, vy: -1 - Math.random(),
+            gravity: -0.02, life: 1, decay: 0.02,
+            size: 3, color: '#ff7799', shape: 'star',
+          });
+        }
+        people = people.filter(x => x.id !== p.id);
+      }
+    }
+  }
+}
+
+// --- Person drawing (ground people, dropped, unloading) ---
+function drawPerson(p) {
+  if (p.state === 'in_cage' || p.state === 'in_ambulance') return;
+  drawPersonAt(p, p.x - camera.x, p.y, /*animate*/ true);
+  // Show name when in danger or always above
+  if (p.state === 'idle' || p.state === 'dropped_waiting') {
+    ctx.save();
+    ctx.font = "bold 12px 'Comic Sans MS', cursive";
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#fff';
+    ctx.shadowColor = 'rgba(0,0,0,0.6)'; ctx.shadowBlur = 3;
+    ctx.fillText(p.name, p.x - camera.x, p.y - 22);
+    ctx.restore();
+  }
+}
+
+function drawPersonAt(p, x, y, animate) {
+  const c = p.color;
+  ctx.save();
+  ctx.translate(x, y);
+  const walking = animate && (p.state === 'boarding' || p.state === 'unloading') && Math.abs(p.x - p.targetX) > 0.5;
+  if (walking) p.walkPhase += 0.3;
+  const legSwing = walking ? Math.sin(p.walkPhase) * 4 : 0;
+
+  let armRY = -2;
+  if (animate && (p.state === 'idle' || p.state === 'dropped_waiting')) {
+    p.waveAmount += 0.1;
+    if (p.inDanger) armRY = -10 + Math.sin(p.waveAmount * p.waveSpeed) * 4;
+    else            armRY = -4 + Math.sin(p.waveAmount * 1.5) * 2;
+  }
+
+  // Legs
+  ctx.fillStyle = c.pants;
+  ctx.fillRect(-4, 12, 3, 8 + legSwing);
+  ctx.fillRect(1, 12, 3, 8 - legSwing);
+  // Body
+  ctx.fillStyle = c.shirt;
+  ctx.fillRect(-5, 4, 10, 10);
+  // Arms
+  ctx.fillStyle = c.skin;
+  ctx.fillRect(-7, 5, 2, 7);
+  ctx.save();
+  ctx.translate(6, 6);
+  ctx.rotate(armRY * 0.1);
+  ctx.fillRect(-1, 0, 2, 7);
+  ctx.restore();
+  // Head
+  ctx.fillStyle = c.skin;
+  ctx.beginPath(); ctx.arc(0, 0, 5, 0, Math.PI * 2); ctx.fill();
+  // Hair
+  ctx.fillStyle = c.hair;
+  ctx.beginPath(); ctx.arc(0, -1, 5, Math.PI, Math.PI * 2); ctx.fill();
+  // Eyes
+  ctx.fillStyle = '#222';
+  ctx.fillRect(-2, -1, 1, 1.5);
+  ctx.fillRect(1, -1, 1, 1.5);
+  // Smile
+  ctx.strokeStyle = '#444'; ctx.lineWidth = 0.8;
+  ctx.beginPath(); ctx.arc(0, 1.5, 1.4, 0.1, Math.PI - 0.1); ctx.stroke();
+
+  // VIP gold crown
+  if (p.isVip) {
+    ctx.fillStyle = '#ffd44a';
+    ctx.shadowColor = '#ffe888'; ctx.shadowBlur = 6;
+    ctx.beginPath();
+    ctx.moveTo(-5, -7);
+    ctx.lineTo(-5, -10);
+    ctx.lineTo(-2, -8);
+    ctx.lineTo(0, -12);
+    ctx.lineTo(2, -8);
+    ctx.lineTo(5, -10);
+    ctx.lineTo(5, -7);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#a07700'; ctx.lineWidth = 0.6;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+    // Tiny gem
+    ctx.fillStyle = '#ff5577';
+    ctx.beginPath(); ctx.arc(0, -10, 0.8, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // Danger "!" bubble
+  if (animate && p.state === 'idle' && p.inDanger) {
+    const bob = Math.sin(Date.now() * 0.008) * 2;
+    ctx.fillStyle = '#ffeb3b';
+    ctx.beginPath(); ctx.arc(0, -16 + bob, 7, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#222'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.fillStyle = '#222';
+    ctx.font = "bold 12px 'Comic Sans MS', cursive";
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('!', 0, -16 + bob);
+    ctx.textBaseline = 'alphabetic';
+  }
+  // "Wait" bubble for dropped
+  if (animate && p.state === 'dropped_waiting') {
+    const bob = Math.sin(Date.now() * 0.005) * 2;
+    ctx.fillStyle = '#bce0ff';
+    ctx.beginPath(); ctx.arc(0, -16 + bob, 7, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#1a508a'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.fillStyle = '#1a508a';
+    ctx.font = "bold 11px 'Comic Sans MS', cursive";
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('?', 0, -16 + bob);
+    ctx.textBaseline = 'alphabetic';
+  }
+
+  ctx.restore();
+}
+
+// --- HUD + banner ---
+function drawHUD() {
+  ctx.save();
+  ctx.font = '28px serif';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#fff';
+  ctx.shadowColor = 'rgba(0,0,0,0.5)'; ctx.shadowBlur = 4;
+  let hs = '';
+  for (let i = 0; i < hearts; i++) hs += '❤️';
+  for (let i = hearts; i < HEART_MAX; i++) hs += '🤍';
+  ctx.fillText(hs, 14, 36);
+
+  ctx.textAlign = 'right';
+  ctx.font = "bold 28px 'Comic Sans MS', cursive";
+  ctx.fillStyle = '#fff';
+  ctx.fillText('🏥 ' + score, W - 14, 36);
+
+  ctx.font = "16px 'Comic Sans MS', cursive";
+  ctx.fillStyle = '#fff5a8';
+  ctx.fillText('Rescued: ' + rescuedThisLevel.length + '   Lost: ' + lostThisLevel, W - 14, 60);
+
+  ctx.textAlign = 'left';
+  ctx.font = "16px 'Comic Sans MS', cursive";
+  ctx.fillStyle = '#fff';
+  ctx.fillText('Cage: ' + cage.passengers.length + ' / ' + CAGE_CAPACITY, 14, 60);
+  if (speedBoost > 0) {
+    ctx.fillStyle = '#7eff7e';
+    ctx.font = "bold 16px 'Comic Sans MS', cursive";
+    ctx.fillText('⚡ ' + Math.ceil(speedBoost / 60) + 's', 14, 84);
+  }
+  // Music status indicator (toggled with M)
+  ctx.font = "16px serif";
+  ctx.textAlign = 'right';
+  ctx.fillStyle = musicState.on ? 'rgba(255,255,255,0.85)' : 'rgba(180,180,180,0.6)';
+  ctx.fillText(musicState.on ? '🎵' : '🔇', W - 14, 84);
+
+  // Off-screen danger arrows
+  for (const p of people) {
+    if (p.state !== 'idle' || !p.inDanger) continue;
+    const sx = p.x - camera.x;
+    if (sx < 30) drawArrowIndicator(20, H * 0.5, '←', '#ff5566');
+    else if (sx > W - 30) drawArrowIndicator(W - 20, H * 0.5, '→', '#ff5566');
+  }
+
+  // Hint text early on
+  if (stateTimer < 360 && gameState === 'playing') {
+    const fade = Math.max(0, 1 - stateTimer / 360);
+    ctx.textAlign = 'center';
+    ctx.font = "16px 'Comic Sans MS', cursive";
+    ctx.fillStyle = `rgba(255,255,255,${fade})`;
+    ctx.shadowBlur = 0;
+    ctx.fillText('Arrows to fly  •  SPACE: cage  •  X: drop a passenger  •  M: music', W / 2, 36);
+    ctx.fillText("Cage on ground? You can't fly! Wind it back up first.", W / 2, 60);
+  }
+  ctx.restore();
+}
+function drawArrowIndicator(x, y, ch, color) {
+  ctx.save();
+  ctx.font = "bold 36px 'Comic Sans MS', cursive";
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  const pulse = 0.6 + 0.4 * Math.sin(Date.now() * 0.008);
+  ctx.fillStyle = color; ctx.globalAlpha = pulse;
+  ctx.shadowColor = '#000'; ctx.shadowBlur = 6;
+  ctx.fillText(ch, x, y);
+  ctx.restore();
+}
+
+function drawLevelBanner() {
+  if (gameState !== 'playing') return;
+  const cfg = level.config;
+  let label = '';
+  let color = '#fff';
+  const types = { volcano: '🌋 VOLCANOES', tornado: '🌪 TORNADOES', flood: '🌊 FLOOD' };
+  label = `Level ${currentLevelIdx + 1}: ${cfg.name} — ${types[cfg.disaster]}`;
+  color = '#ff7a8c';
+  ctx.save();
+  ctx.font = "bold 22px 'Comic Sans MS', cursive";
+  ctx.textAlign = 'center';
+  ctx.fillStyle = color;
+  ctx.shadowColor = 'rgba(0,0,0,0.6)'; ctx.shadowBlur = 6;
+  ctx.fillText(label, W / 2, 90);
+  ctx.restore();
+}
+
+// --- Level complete celebration ---
+let celebPhase = 0;
+function drawLevelComplete() {
+  celebPhase += 0.05;
+  ctx.save();
+  // Background dim
+  ctx.globalAlpha = 0.7;
+  ctx.fillStyle = '#0a1424';
+  ctx.fillRect(0, 0, W, H);
+  ctx.globalAlpha = 1;
+
+  // Confetti particles (sprinkled)
+  for (let i = 0; i < 40; i++) {
+    const x = ((i * 137 + (Date.now() * 0.05) % 137) % W);
+    const y = ((Date.now() * 0.1 + i * 53) % H);
+    const c = ['#ffd44a', '#ff7799', '#88c0ff', '#9bff77', '#bb88ff'][i % 5];
+    ctx.fillStyle = c;
+    ctx.fillRect(x, y, 4, 6);
+  }
+
+  // Title
+  ctx.textAlign = 'center';
+  ctx.font = "bold 46px 'Comic Sans MS', cursive";
+  ctx.fillStyle = '#ffd44a';
+  ctx.shadowColor = 'rgba(0,0,0,0.5)'; ctx.shadowBlur = 8;
+  const titleBob = Math.sin(celebPhase * 2) * 4;
+  ctx.fillText('★ Level Complete! ★', W / 2, 80 + titleBob);
+
+  ctx.font = "bold 22px 'Comic Sans MS', cursive";
+  ctx.fillStyle = '#fff';
+  const rescuedCount = rescuedThisLevel.length;
+  ctx.fillText(`Rescued ${rescuedCount} ${rescuedCount === 1 ? 'person' : 'people'}!`, W / 2, 130);
+  if (lostThisLevel > 0) {
+    ctx.font = "16px 'Comic Sans MS', cursive";
+    ctx.fillStyle = '#ffaaaa';
+    ctx.fillText(`(Lost ${lostThisLevel})`, W / 2, 156);
+  }
+
+  // Avatar grid
+  const cellW = 110, cellH = 130;
+  const cols = Math.min(6, Math.max(2, Math.ceil(Math.sqrt(rescuedCount))));
+  const rows = Math.max(1, Math.ceil(rescuedCount / cols));
+  const gridW = cols * cellW;
+  const gridH = rows * cellH;
+  const gridX = W / 2 - gridW / 2;
+  const gridY = 200;
+  for (let i = 0; i < rescuedCount; i++) {
+    const r = Math.floor(i / cols), c = i % cols;
+    const cx = gridX + c * cellW + cellW / 2;
+    const cy = gridY + r * cellH + cellH / 2;
+    drawCelebPerson(rescuedThisLevel[i], cx, cy, i);
+  }
+
+  // Footer
+  ctx.font = "20px 'Comic Sans MS', cursive";
+  ctx.fillStyle = '#aaccff';
+  ctx.fillText('Tap or press space for next level →', W / 2, H - 40);
+  ctx.restore();
+}
+
+function drawCelebPerson(rec, cx, cy, i) {
+  const phase = celebPhase * 1.5 + i * 0.6;
+  const jump = Math.max(0, Math.sin(phase * 2) * 14);
+  // Shadow on ground
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + 30, 18 - jump * 0.3, 4, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Mini character (scaled up for visibility)
+  ctx.save();
+  ctx.translate(cx, cy - jump);
+  ctx.scale(1.6, 1.6);
+  const c = rec.color;
+
+  // Legs (no walk)
+  ctx.fillStyle = c.pants;
+  ctx.fillRect(-4, 12, 3, 8);
+  ctx.fillRect(1, 12, 3, 8);
+  // Body
+  ctx.fillStyle = c.shirt;
+  ctx.fillRect(-5, 4, 10, 10);
+
+  // BOTH arms waving high, out to the sides — alternating motion
+  const wave = Math.sin(phase * 4) * 0.45;
+  ctx.fillStyle = c.skin;
+  // Left arm (out to upper-left, oscillating)
+  ctx.save();
+  ctx.translate(-5, 4);
+  ctx.rotate(-1.0 + wave);  // ~-57° to ~-31°: arm out and up to the left
+  ctx.fillRect(-1, -8, 2, 8);
+  // Hand
+  ctx.beginPath(); ctx.arc(0, -8, 1.5, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  // Right arm (out to upper-right, opposite phase)
+  ctx.save();
+  ctx.translate(5, 4);
+  ctx.rotate(1.0 - wave);   // mirror
+  ctx.fillRect(-1, -8, 2, 8);
+  ctx.beginPath(); ctx.arc(0, -8, 1.5, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+
+  // Head
+  ctx.fillStyle = c.skin;
+  ctx.beginPath(); ctx.arc(0, 0, 5, 0, Math.PI * 2); ctx.fill();
+  // Hair
+  ctx.fillStyle = c.hair;
+  ctx.beginPath(); ctx.arc(0, -1, 5, Math.PI, Math.PI * 2); ctx.fill();
+  // Eyes (happy)
+  ctx.fillStyle = '#222';
+  ctx.fillRect(-2, -1, 1, 1.5);
+  ctx.fillRect(1, -1, 1, 1.5);
+  // Big smile
+  ctx.strokeStyle = '#aa3a3a'; ctx.lineWidth = 1.2;
+  ctx.beginPath(); ctx.arc(0, 1.5, 2.2, 0.1, Math.PI - 0.1); ctx.stroke();
+
+  ctx.restore();
+
+  // Name underneath (gold + crown for VIPs)
+  ctx.font = "bold 16px 'Comic Sans MS', cursive";
+  ctx.fillStyle = rec.isVip ? '#ffd44a' : '#fff5a8';
+  ctx.textAlign = 'center';
+  ctx.shadowColor = 'rgba(0,0,0,0.6)'; ctx.shadowBlur = 4;
+  ctx.fillText((rec.isVip ? '👑 ' : '') + rec.name, cx, cy + 50);
+}
+
+function drawGameOver() {
+  if (gameState !== 'gameover') return;
+  const a = Math.min(1, stateTimer / 60);
+  ctx.save();
+  ctx.globalAlpha = a * 0.6;
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+  ctx.globalAlpha = a;
+  ctx.textAlign = 'center';
+  ctx.font = "bold 46px 'Comic Sans MS', cursive";
+  ctx.fillStyle = '#ff8aaa';
+  ctx.shadowColor = 'rgba(0,0,0,0.5)'; ctx.shadowBlur = 8;
+  ctx.fillText('Mission over', W / 2, H / 2 - 30);
+  ctx.font = "26px 'Comic Sans MS', cursive";
+  ctx.fillStyle = '#fff5a8';
+  ctx.fillText('Total saved: ' + totalRescued, W / 2, H / 2 + 14);
+  ctx.font = "22px 'Comic Sans MS', cursive";
+  ctx.fillStyle = '#fff';
+  ctx.fillText('Tap or press space to fly again 🚁', W / 2, H / 2 + 56);
+  ctx.restore();
+}
+
+// --- Level completion check ---
+function isLevelOver() {
+  if (people.length > 0) return false;
+  if (cage.passengers.length > 0) return false;
+  if (ambulance.passengers.length > 0) return false;
+  if (ambulance.state !== 'idle') return false;
+  return true;
+}
+
+// --- Dev menu (Shift+D toggles; press 1/2/3 to jump to that level) ---
+let devMenuOpen = false;
+window.addEventListener('keydown', e => {
+  if ((e.key === 'D' || e.key === 'd') && e.shiftKey) {
+    devMenuOpen = !devMenuOpen;
+    e.preventDefault();
+    return;
+  }
+  if (devMenuOpen && (e.key === '1' || e.key === '2' || e.key === '3')) {
+    const idx = parseInt(e.key, 10) - 1;
+    if (idx >= 0 && idx < LEVELS.length) {
+      devMenuOpen = false;
+      // Jumping resets per-level state but preserves the running score so dev
+      // testing doesn't wipe progress unless they game-over.
+      startLevel(idx);
+    }
+    e.preventDefault();
+  }
+});
+
+function drawDevMenu() {
+  if (!devMenuOpen) return;
+  ctx.save();
+  const w = 380, h = 220;
+  const x = W / 2 - w / 2, y = H / 2 - h / 2;
+  ctx.fillStyle = 'rgba(0,0,0,0.88)';
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = '#ffd44a'; ctx.lineWidth = 3;
+  ctx.strokeRect(x, y, w, h);
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffd44a';
+  ctx.font = "bold 22px 'Comic Sans MS', cursive";
+  ctx.fillText('🛠 DEV — Jump to Level', W / 2, y + 38);
+
+  ctx.font = "20px 'Comic Sans MS', cursive";
+  ctx.fillStyle = '#fff';
+  ctx.fillText('1   🌋  Volcano Valley', W / 2, y + 90);
+  ctx.fillText('2   🌪  Twister Town',    W / 2, y + 122);
+  ctx.fillText('3   🌊  Flood Plains',    W / 2, y + 154);
+
+  ctx.font = "13px 'Comic Sans MS', cursive";
+  ctx.fillStyle = '#aac6ff';
+  ctx.fillText('Shift+D to close', W / 2, y + 195);
+  ctx.restore();
+}
+
+// --- Restart / advance ---
+function tryAdvance() {
+  if (gameState === 'gameover' && stateTimer > 30) {
+    totalRescued = 0;
+    score = 0;
+    startLevel(0);
+    return;
+  }
+  if (gameState === 'levelComplete' && stateTimer > 60) {
+    startLevel((currentLevelIdx + 1) % LEVELS.length);
+  }
+}
+canvas.addEventListener('click', tryAdvance);
+canvas.addEventListener('touchstart', tryAdvance, { passive: true });
+window.addEventListener('keydown', e => {
+  if ((gameState === 'gameover' || gameState === 'levelComplete') && stateTimer > 30 &&
+      (e.key === ' ' || e.key === 'Enter')) {
+    tryAdvance();
+  }
+});
+
+// =============================================================================
+// HAZARDS — bombs (volcanic rocks + tornado wood), floating debris, power-ups
+// =============================================================================
+
+// --- Bombs (volcanic rocks AND tornado wood debris) ---
+function spawnVolcanicBomb(v) {
+  bombs.push({
+    type: 'rock',
+    x: v.cx + (Math.random() - 0.5) * 14,
+    y: v.peakY,
+    vx: (Math.random() - 0.5) * 7,
+    vy: -8 - Math.random() * 5,
+    life: 600,
+    rot: Math.random() * Math.PI,
+    vrot: (Math.random() - 0.5) * 0.4,
+  });
+}
+function spawnTornadoDebris(t) {
+  const angle = Math.random() * Math.PI * 2;
+  bombs.push({
+    type: 'wood',
+    x: t.x + Math.cos(angle) * t.radius,
+    y: groundY() - 100 - Math.random() * 100,
+    vx: Math.cos(angle) * (3 + Math.random() * 4),
+    vy: -3 - Math.random() * 3,
+    life: 360,
+    rot: Math.random() * Math.PI,
+    vrot: (Math.random() - 0.5) * 0.5,
+  });
+}
+function updateBombs() {
+  for (const b of bombs) {
+    b.x += b.vx;
+    b.y += b.vy;
+    b.vy += 0.25;
+    b.rot += b.vrot;
+    // Trail
+    if (b.type === 'rock' && Math.random() < 0.6) {
+      spawnParticle({
+        x: b.x, y: b.y,
+        vx: -b.vx * 0.2 + (Math.random() - 0.5),
+        vy: -1 - Math.random(),
+        gravity: 0.04,
+        life: 1, decay: 0.05,
+        size: 3 + Math.random() * 2,
+        color: ['#ff8833', '#ffaa44', '#ffd566'][Math.floor(Math.random() * 3)],
+        shape: 'circle',
+      });
+    }
+    // Heli collision
+    if (heli.invuln <= 0) {
+      const dx = b.x - heli.x, dy = b.y - heli.y;
+      if (dx * dx + dy * dy < 24 * 24) {
+        b.life = 0;
+        onHeliHit(b.x, b.y);
+        for (let i = 0; i < 10; i++) {
+          spawnParticle({
+            x: b.x, y: b.y,
+            vx: (Math.random() - 0.5) * 6,
+            vy: (Math.random() - 0.5) * 6,
+            gravity: 0.1,
+            life: 1, decay: 0.04,
+            size: 3 + Math.random() * 3,
+            color: b.type === 'rock' ? '#ff7733' : '#bb8855',
+            shape: 'circle',
+          });
+        }
+        continue;
+      }
+    }
+    // Person collision (volcanic bomb only — tornado debris flies higher)
+    if (b.type === 'rock' && b.y >= groundY() - PERSON_H * 1.3) {
+      for (const p of people) {
+        if (p.state !== 'idle' && p.state !== 'boarding' && p.state !== 'dropped_waiting') continue;
+        const dx = b.x - p.x;
+        const dy = b.y - (p.y + PERSON_H / 2);
+        if (dx * dx + dy * dy < 14 * 14) {
+          b.life = 0;
+          burnPerson(p);
+          break;
+        }
+      }
+    }
+    // Ground impact
+    if (b.y > groundY()) {
+      b.life = 0;
+      for (let i = 0; i < 8; i++) {
+        spawnParticle({
+          x: b.x, y: groundY(),
+          vx: (Math.random() - 0.5) * 5,
+          vy: -1 - Math.random() * 3,
+          gravity: 0.2,
+          life: 1, decay: 0.04,
+          size: 3 + Math.random() * 2,
+          color: b.type === 'rock' ? '#ff7733' : '#aa8855',
+          shape: 'circle',
+        });
+      }
+    }
+    b.life--;
+  }
+  bombs = bombs.filter(b => b.life > 0);
+}
+function drawBombs() {
+  for (const b of bombs) {
+    ctx.save();
+    ctx.translate(b.x - camera.x, b.y);
+    ctx.rotate(b.rot);
+    if (b.type === 'wood') {
+      ctx.fillStyle = '#8a6030';
+      ctx.fillRect(-12, -3, 24, 6);
+      ctx.fillStyle = '#5a3a1a';
+      ctx.fillRect(-12, -3, 24, 1);
+      ctx.fillRect(-12, 2, 24, 1);
+      // Bolts
+      ctx.fillStyle = '#222';
+      ctx.fillRect(-8, -1, 1, 2);
+      ctx.fillRect(7, -1, 1, 2);
+    } else {
+      ctx.shadowColor = '#ff5511';
+      ctx.shadowBlur = 12;
+      ctx.fillStyle = '#3a2a1a';
+      ctx.beginPath();
+      ctx.arc(0, 0, 7, 0, Math.PI * 2); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = '#ffaa33';
+      ctx.beginPath();
+      ctx.moveTo(-5, -2);
+      ctx.lineTo(2, 1);
+      ctx.lineTo(-3, 4);
+      ctx.lineTo(4, -1);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
+// --- Floating debris in flood (logs / barrels) ---
+function spawnFloatingDebris(f, fi) {
+  floatingDebris.push({
+    fi,
+    x: f.x + f.w - 20,
+    type: Math.random() < 0.5 ? 'log' : 'barrel',
+    rotPhase: Math.random() * Math.PI * 2,
+    vx: -0.4 - Math.random() * 0.5,
+    life: 1500,
+  });
+}
+function updateFloatingDebris() {
+  if (gameState === 'playing' && level && level.config.disaster === 'flood') {
+    for (let fi = 0; fi < floods.length; fi++) {
+      const f = floods[fi];
+      if (f.waterY < groundY() - 8 && Math.random() < 0.004) {
+        spawnFloatingDebris(f, fi);
+      }
+    }
+  }
+  for (const d of floatingDebris) {
+    const f = floods[d.fi];
+    if (!f) { d.life = 0; continue; }
+    d.x += d.vx;
+    d.rotPhase += 0.04;
+    if (d.x < f.x - 30) d.life = 0;
+    // Heli collision
+    if (heli.invuln <= 0) {
+      const dx = d.x - heli.x, dy = (f.waterY - 4) - heli.y;
+      if (dx * dx + dy * dy < 28 * 28) { d.life = 0; onHeliHit(d.x, f.waterY); continue; }
+      // Cage collision
+      if (cage.cableLength > 4) {
+        const ddx = d.x - cage.x;
+        const ddy = (f.waterY - 4) - (cage.y + CAGE_H / 2);
+        if (ddx * ddx + ddy * ddy < 24 * 24) {
+          d.life = 0;
+          onHeliHit(cage.x, cage.y);
+        }
+      }
+    }
+    d.life--;
+  }
+  floatingDebris = floatingDebris.filter(d => d.life > 0);
+}
+function drawFloatingDebris() {
+  for (const d of floatingDebris) {
+    const f = floods[d.fi];
+    if (!f) continue;
+    const y = f.waterY - 4;
+    ctx.save();
+    ctx.translate(d.x - camera.x, y);
+    if (d.type === 'log') {
+      ctx.rotate(Math.sin(d.rotPhase) * 0.1);
+      ctx.fillStyle = '#5a3a1a';
+      ctx.fillRect(-16, -5, 32, 10);
+      ctx.fillStyle = '#3a2a10';
+      ctx.beginPath(); ctx.arc(-16, 0, 5, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(16, 0, 5, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = '#3a2a10'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(-12, 0); ctx.lineTo(12, 0); ctx.stroke();
+    } else {
+      ctx.rotate(Math.sin(d.rotPhase) * 0.15);
+      ctx.fillStyle = '#a04020';
+      ctx.fillRect(-10, -10, 20, 20);
+      ctx.fillStyle = '#7a3010';
+      ctx.fillRect(-10, -10, 20, 2);
+      ctx.fillRect(-10, 8, 20, 2);
+      ctx.fillRect(-10, -1, 20, 2);
+      ctx.fillStyle = '#ffd44a';
+      ctx.font = "bold 10px 'Comic Sans MS', cursive";
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('!', 0, 4);
+    }
+    ctx.restore();
+  }
+}
+
+// --- Wind gusts (tornado level) ---
+function updateWindGusts() {
+  if (!level || level.config.disaster !== 'tornado' || gameState !== 'playing') return;
+  if (windGust.frames > 0) {
+    windGust.frames--;
+    heli.vx += windGust.vx * 0.04;
+    if (Math.random() < 0.6) {
+      spawnParticle({
+        x: camera.x + Math.random() * W,
+        y: 30 + Math.random() * (groundY() - 60),
+        vx: windGust.vx * 5,
+        vy: 0,
+        gravity: 0,
+        life: 1, decay: 0.04,
+        size: 2 + Math.random() * 2,
+        color: 'rgba(220,210,200,0.55)',
+        shape: 'circle',
+      });
+    }
+  } else if (Math.random() < 0.005) {
+    windGust.vx = (Math.random() < 0.5 ? -1 : 1) * (1 + Math.random() * 2);
+    windGust.frames = 60 + Math.floor(Math.random() * 80);
+  }
+}
+
+// --- Lightning (tornado level) ---
+function updateLightning() {
+  if (!level || level.config.disaster !== 'tornado' || gameState !== 'playing') return;
+  if (lightning.flashFrames > 0) lightning.flashFrames--;
+  if (lightning.strikeFrames > 0) lightning.strikeFrames--;
+  if (Math.random() < 0.0035) {
+    lightning.flashFrames = 8;
+    lightning.strikeFrames = 25;
+    const sx = Math.random() * WORLD_W;
+    lightning.strikeBranches = [];
+    let cx = sx, cy = 0;
+    while (cy < groundY()) {
+      lightning.strikeBranches.push({ x: cx, y: cy });
+      cx += (Math.random() - 0.5) * 30;
+      cy += 20 + Math.random() * 18;
+    }
+    lightning.strikeBranches.push({ x: cx, y: groundY() });
+    playRumble();
+  }
+}
+function drawLightningOverlay() {
+  if (lightning.flashFrames > 0) {
+    ctx.fillStyle = `rgba(255,255,240,${(lightning.flashFrames / 8) * 0.45})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+  if (lightning.strikeFrames > 0 && lightning.strikeBranches.length > 1) {
+    ctx.save();
+    ctx.strokeStyle = '#fff8aa';
+    ctx.lineWidth = 3;
+    ctx.shadowColor = '#fff'; ctx.shadowBlur = 14;
+    ctx.globalAlpha = lightning.strikeFrames / 25;
+    ctx.beginPath();
+    for (let i = 0; i < lightning.strikeBranches.length; i++) {
+      const p = lightning.strikeBranches[i];
+      const x = p.x - camera.x;
+      if (i === 0) ctx.moveTo(x, p.y); else ctx.lineTo(x, p.y);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+// --- Power-ups ---
+function maybeSpawnPowerUp() {
+  if (gameState !== 'playing') return;
+  // ~one per 12 seconds on average
+  if (powerUps.length < 2 && Math.random() < 0.0014) {
+    const types = ['heart', 'speed'];
+    powerUps.push({
+      x: 200 + Math.random() * (WORLD_W - 400),
+      y: 80 + Math.random() * (groundY() - 220),
+      type: types[Math.floor(Math.random() * types.length)],
+      phase: Math.random() * Math.PI * 2,
+      life: 1500,
+    });
+  }
+}
+function updatePowerUps() {
+  maybeSpawnPowerUp();
+  for (const pu of powerUps) {
+    pu.phase += 0.06;
+    pu.life--;
+    const dx = pu.x - heli.x, dy = pu.y - heli.y;
+    if (dx * dx + dy * dy < 32 * 32) {
+      pu.life = 0;
+      applyPowerUp(pu.type);
+    }
+  }
+  powerUps = powerUps.filter(pu => pu.life > 0);
+  if (speedBoost > 0) speedBoost--;
+}
+function applyPowerUp(type) {
+  if (type === 'heart' && hearts < HEART_MAX) {
+    hearts++;
+    floats.push(new FloatText(heli.x, heli.y - 22, '+❤️', '#ff7799'));
+    spawnPickupBurst('#ff7799');
+  } else if (type === 'heart') {
+    // Already full — give bonus points
+    score += 50;
+    floats.push(new FloatText(heli.x, heli.y - 22, '+50!', '#ff7799'));
+    spawnPickupBurst('#ff7799');
+  } else if (type === 'speed') {
+    speedBoost = 60 * 8;
+    floats.push(new FloatText(heli.x, heli.y - 22, '⚡ SPEED!', '#7eff7e'));
+    spawnPickupBurst('#7eff7e');
+  }
+  playRescue();
+}
+function spawnPickupBurst(color) {
+  for (let i = 0; i < 14; i++) {
+    spawnParticle({
+      x: heli.x, y: heli.y,
+      vx: (Math.random() - 0.5) * 5,
+      vy: (Math.random() - 0.5) * 5 - 2,
+      gravity: -0.02,
+      life: 1, decay: 0.025,
+      size: 3,
+      color,
+      shape: 'star',
+    });
+  }
+}
+function drawPowerUps() {
+  for (const pu of powerUps) {
+    const bob = Math.sin(pu.phase) * 4;
+    const pulse = 0.85 + 0.15 * Math.sin(pu.phase * 3);
+    ctx.save();
+    ctx.translate(pu.x - camera.x, pu.y + bob);
+    ctx.scale(pulse, pulse);
+    ctx.shadowColor = pu.type === 'heart' ? '#ff99bb' : '#aaff99';
+    ctx.shadowBlur = 18;
+    // Halo
+    ctx.fillStyle = pu.type === 'heart' ? 'rgba(255,170,200,0.3)' : 'rgba(170,255,170,0.3)';
+    ctx.beginPath(); ctx.arc(0, 0, 18, 0, Math.PI * 2); ctx.fill();
+    // Icon
+    ctx.shadowBlur = 0;
+    ctx.font = "26px serif";
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = pu.type === 'heart' ? '#ff5577' : '#ffd44a';
+    ctx.fillText(pu.type === 'heart' ? '❤️' : '⚡', 0, 0);
+    ctx.restore();
+  }
+}
+
+// --- Cracking dam (visual on flood level) ---
+function drawDamCracks(f, x, damTop, damW) {
+  if (!level || level.config.disaster !== 'flood') return;
+  const crackProgress = Math.min(1, levelTimer / (level.config.duration * 0.5));
+  const numCracks = Math.floor(crackProgress * 5);
+  if (numCracks <= 0) return;
+  ctx.save();
+  ctx.strokeStyle = 'rgba(40,40,40,0.85)';
+  ctx.lineWidth = 1.5;
+  for (let i = 0; i < numCracks; i++) {
+    const seed = (i * 73 + Math.floor(f.damX)) % 1000;
+    const startX = x + 6 + ((seed * 13) % (damW - 12));
+    const startY = damTop + 30 + i * 28;
+    ctx.beginPath();
+    ctx.moveTo(startX, startY);
+    let cx = startX, cy = startY;
+    for (let j = 1; j <= 5; j++) {
+      cx += ((seed * j * 7.13) % 7) - 3.5;
+      cy += 6 + ((seed * j * 3.7) % 5);
+      ctx.lineTo(cx, cy);
+    }
+    ctx.stroke();
+  }
+  // Water leaks at advanced cracks
+  if (numCracks >= 3 && Math.random() < 0.4) {
+    spawnParticle({
+      x: f.damX + (Math.random() - 0.5) * 24,
+      y: damTop + 40 + Math.random() * (DAM_HEIGHT - 60),
+      vx: (Math.random() - 0.5) * 0.6,
+      vy: 0.4 + Math.random(),
+      gravity: 0.04,
+      life: 1, decay: 0.04,
+      size: 2,
+      color: 'rgba(150,200,255,0.85)',
+      shape: 'circle',
+    });
+  }
+  ctx.restore();
+}
+
+// =============================================================================
+// END HAZARDS
+// =============================================================================
+
+// --- Main update / draw ---
+function update() {
+  stateTimer++;
+  updateClouds();
+  updateMusic();
+  if (gameState !== 'playing') {
+    updateParticles();
+    floats.forEach(f => f.update());
+    floats = floats.filter(f => f.life > 0);
+    return;
+  }
+  levelTimer++;
+
+  updateHelicopter();
+  updateCage();
+  updateVolcanoes();
+  updateTornadoes();
+  updateFloods();
+  updateBombs();
+  updateFloatingDebris();
+  updateWindGusts();
+  updateLightning();
+  updatePowerUps();
+  if (screenShakeFrames > 0) screenShakeFrames--;
+  updatePeople();
+  updateAmbulance();
+  // Lock facing direction to current motion so the ambulance always points the way it's driving
+  if (Math.abs(ambulance.vx) > 0.1) ambulance.dir = Math.sign(ambulance.vx);
+  // Ambulance moves x
+  ambulance.x += ambulance.vx;
+  // Clamp ambulance position to world bounds
+  ambulance.x = Math.max(20, Math.min(WORLD_W - 90, ambulance.x));
+
+  updateParticles();
+  floats.forEach(f => f.update());
+  floats = floats.filter(f => f.life > 0);
+  cameraFollow(false);
+
+  if (isLevelOver()) {
+    gameState = 'levelComplete';
+    stateTimer = 0;
+    celebPhase = 0;
+    playLevelWin();
+  }
+}
+
+function draw() {
+  ctx.save();
+  // Apply screen shake (decays with time)
+  if (screenShakeFrames > 0) {
+    const t = screenShakeFrames / 32;
+    const m = screenShakeMag * t;
+    ctx.translate((Math.random() - 0.5) * m * 2, (Math.random() - 0.5) * m * 2);
+  }
+
+  drawBackground();
+  drawSafetyZone();
+
+  // Volcanoes
+  for (const v of volcanoes) drawVolcano(v);
+
+  // Floods (water + platforms) and dams
+  for (const f of floods) drawFlood(f);
+  for (const f of floods) drawDam(f);
+
+  // Floating debris (logs/barrels) on top of water
+  drawFloatingDebris();
+
+  // Ambulance (on ground, behind people for layering)
+  drawAmbulance();
+
+  // People
+  for (const p of people) drawPerson(p);
+
+  // Tornadoes (atmospheric, in front)
+  for (const t of tornadoes) drawTornado(t);
+
+  // Hazards: bombs (rocks + wood debris)
+  drawBombs();
+
+  // Cage and helicopter (top of scene)
+  drawCageAndCable();
+  drawHelicopter();
+
+  // Power-ups float in the sky in front of background
+  drawPowerUps();
+
+  // Particles + floats
+  drawParticles();
+  floats.forEach(f => f.draw());
+
+  ctx.restore(); // end screen shake
+
+  // Lightning overlays the world but ignores screen shake
+  drawLightningOverlay();
+
+  drawLevelBanner();
+  drawHUD();
+
+  if (gameState === 'levelComplete') drawLevelComplete();
+  drawGameOver();
+  drawDevMenu();
+}
+
+function loop() {
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+startLevel(0);
+loop();
+</script>
+</body>
+</html>
