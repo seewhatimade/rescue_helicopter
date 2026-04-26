@@ -4,6 +4,8 @@ A small browser game I built for my four-year-old daughter. You fly a
 helicopter into disaster zones, lower a rescue cage to pick people up, and
 ferry them back to a hospital where an ambulance takes over.
 
+https://seewhatimade.github.io/rescue_helicopter/
+
 ## Playing it
 
 Open `rescue_helicopter.html` in any modern browser. No build step, no
